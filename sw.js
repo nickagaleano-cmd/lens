@@ -3,80 +3,80 @@
 // the first visit. VERSION is a content hash, so any change installs a clean
 // new cache and the old one is deleted. Built by tools/build-pages.mjs
 // <precache>
-const VERSION = 'lens-4f3ef381d8';
+const VERSION = 'lens-c05381408e';
 const PRECACHE = [
-  ['./', 11033],
-  ['aesthetic-worker.js', 2028],
-  ['aesthetic.js', 1861],
-  ['app.js', 65961],
-  ['backup.js', 7812],
-  ['blaze_face_short_range.tflite', 229746],
-  ['borders.js', 5105],
-  ['camera.js', 8665],
-  ['curves.js', 4998],
-  ['db.js', 4598],
-  ['editor.js', 39973],
-  ['efficientdet_lite0.tflite', 4602795],
-  ['enhance.js', 2799],
-  ['face_landmarker.task', 3758596],
-  ['favicon-32.png', 387],
-  ['first-launch.js', 5335],
-  ['frames.js', 3475],
-  ['framing.js', 6370],
-  ['gl.js', 31506],
-  ['icon-180.png', 2241],
-  ['icon-192.png', 2506],
-  ['icon-512.png', 9313],
-  ['index.html', 11033],
-  ['install.js', 3834],
-  ['library.js', 36860],
-  ['lut-amber.png', 718281],
-  ['lut-bloom.png', 777426],
-  ['lut-chalk.png', 20511],
-  ['lut-coast.png', 749726],
-  ['lut-dusk.png', 691494],
-  ['lut-frost.png', 740019],
-  ['lut-honey.png', 601815],
-  ['lut-ink.png', 25737],
-  ['lut-meadow.png', 707763],
-  ['lut-rust.png', 807193],
-  ['lut-tide.png', 48597],
-  ['lut-vivid.png', 461565],
-  ['manifest.json', 744],
-  ['maskable-512.png', 7464],
-  ['masks.js', 6138],
-  ['night.js', 5627],
-  ['nima_aesthetic_fp16.tflite', 6448632],
-  ['pose_landmarker_lite.task', 5777746],
-  ['poses.js', 3775],
-  ['presets.js', 3076],
-  ['render.js', 5588],
-  ['score.js', 19067],
-  ['selfie_segmenter.tflite', 249537],
-  ['splash-1080x2340.png', 18392],
-  ['splash-1125x2436.png', 19959],
-  ['splash-1170x2532.png', 20901],
-  ['splash-1179x2556.png', 21583],
-  ['splash-1206x2622.png', 22041],
-  ['splash-1242x2688.png', 23186],
-  ['splash-1260x2736.png', 23718],
-  ['splash-1284x2778.png', 24292],
-  ['splash-1290x2796.png', 24491],
-  ['splash-1320x2868.png', 25465],
-  ['splash-750x1334.png', 9042],
-  ['splash-828x1792.png', 11863],
-  ['style.css', 39960],
-  ['tf-backend-cpu.min.js', 132422],
-  ['tf-core.min.js', 294062],
-  ['tf-tflite.min.js', 1219490],
-  ['tflite_web_api_cc_simd.js', 78797],
-  ['tflite_web_api_cc_simd.wasm', 3689633],
-  ['util.js', 17053],
-  ['vision-worker.js', 17452],
-  ['vision.js', 3468],
-  ['vision_bundle.mjs', 155990],
-  ['vision_wasm_module_internal.js', 336662],
-  ['vision_wasm_module_internal.wasm', 14665738],
+  ['./', 11033, 'c13cfa5131e112fb'],
+  ['aesthetic-worker.js', 2028, '30f56a9c5b2e013d'],
+  ['aesthetic.js', 1861, '6a6576f39d123904'],
+  ['app.js', 66548, '1982313fcffe27bc'],
+  ['backup.js', 7812, 'abfb758d6e25bc87'],
+  ['blaze_face_short_range.tflite', 229746, 'b4578f35940bf5a1'],
+  ['borders.js', 5105, 'bdcf6cdffc524e41'],
+  ['camera.js', 8665, 'aecfe8d0aaf4c043'],
+  ['curves.js', 4998, 'b93b7d50be60d049'],
+  ['db.js', 4598, '0c9a4c691030159c'],
+  ['editor.js', 39973, '914917e6d532ebf7'],
+  ['efficientdet_lite0.tflite', 4602795, '0720bf247bd76e65'],
+  ['enhance.js', 2799, 'be60f637ec110bf7'],
+  ['face_landmarker.task', 3758596, '64184e229b263107'],
+  ['favicon-32.png', 387, '7414a6cbfbb21933'],
+  ['first-launch.js', 5335, '8adabe4af96eef9f'],
+  ['frames.js', 3475, 'a889a6a8065168d2'],
+  ['framing.js', 6370, 'fd4f944a1183dad7'],
+  ['gl.js', 31506, '727601e167539579'],
+  ['icon-180.png', 2241, 'ba97fe5db851a4ac'],
+  ['icon-192.png', 2506, '4f7450841e7a54f7'],
+  ['icon-512.png', 9313, 'a2144aa9cca0441a'],
+  ['index.html', 11033, 'c13cfa5131e112fb'],
+  ['install.js', 3834, '1bd1ec6ede426460'],
+  ['library.js', 36860, 'd9ad2653d6e8ca23'],
+  ['lut-amber.png', 718281, 'd72f0cf76429501e'],
+  ['lut-bloom.png', 777426, 'be68bf88aec054d7'],
+  ['lut-chalk.png', 20511, '14b0049e1a9e1fb9'],
+  ['lut-coast.png', 749726, 'd2472e9b61af182a'],
+  ['lut-dusk.png', 691494, '468fec31c4ffebb2'],
+  ['lut-frost.png', 740019, 'fcf1df7ba65dc26e'],
+  ['lut-honey.png', 601815, '279d57e5f00e4e39'],
+  ['lut-ink.png', 25737, 'dcd8af18cbdc03da'],
+  ['lut-meadow.png', 707763, '5b6aa6bbf979eb0b'],
+  ['lut-rust.png', 807193, '56582585e9baf895'],
+  ['lut-tide.png', 48597, '20ec02204c02c66d'],
+  ['lut-vivid.png', 461565, '795bf5eda350c0e6'],
+  ['manifest.json', 744, '5dbbe4675871c131'],
+  ['maskable-512.png', 7464, 'c68d9781b3298dee'],
+  ['masks.js', 6138, 'b23d8a04ced72ab5'],
+  ['night.js', 5627, '2d2993a0f4ef1aff'],
+  ['nima_aesthetic_fp16.tflite', 6448632, 'a5051a0fcced7356'],
+  ['pose_landmarker_lite.task', 5777746, '59929e1d1ee95287'],
+  ['poses.js', 3775, '91f15ec5bc2556e7'],
+  ['presets.js', 3076, '7d7edcb74786c5f4'],
+  ['render.js', 5588, 'dd7da332f789f160'],
+  ['score.js', 19067, 'b2b8ef91a91b76c6'],
+  ['selfie_segmenter.tflite', 249537, '191ac9529ae506ee'],
+  ['splash-1080x2340.png', 18392, '524f73f56111fb67'],
+  ['splash-1125x2436.png', 19959, 'd463076f590ccadf'],
+  ['splash-1170x2532.png', 20901, 'e293b492af8a1295'],
+  ['splash-1179x2556.png', 21583, 'f4da6fde4c649662'],
+  ['splash-1206x2622.png', 22041, '422e436d09079694'],
+  ['splash-1242x2688.png', 23186, 'c40fbf647c6e8f21'],
+  ['splash-1260x2736.png', 23718, '73ab41528917bc49'],
+  ['splash-1284x2778.png', 24292, '990fb989ea88858d'],
+  ['splash-1290x2796.png', 24491, '53b6283a09621ecc'],
+  ['splash-1320x2868.png', 25465, '411d2cfab948d4ee'],
+  ['splash-750x1334.png', 9042, '15537b83d09b21d5'],
+  ['splash-828x1792.png', 11863, '1e52058eb830d13e'],
+  ['style.css', 39960, '0ce43b817dd0aab7'],
+  ['tf-backend-cpu.min.js', 132422, '4f232e90455e04cc'],
+  ['tf-core.min.js', 294062, '0924438788ff7da5'],
+  ['tf-tflite.min.js', 1219490, '2fb09bf069728bf4'],
+  ['tflite_web_api_cc_simd.js', 78797, 'd5c71816525140d7'],
+  ['tflite_web_api_cc_simd.wasm', 3689633, '40f49cc2d458ec09'],
+  ['util.js', 17053, 'ba84b92d88a10b0f'],
+  ['vision-worker.js', 17452, '2aad4b9419eca101'],
+  ['vision.js', 3468, '60cffc1bc2a9a52a'],
+  ['vision_bundle.mjs', 155990, 'fb0c02c296f44ce0'],
+  ['vision_wasm_module_internal.js', 336662, 'd299962494903617'],
+  ['vision_wasm_module_internal.wasm', 14665738, 'a269e84b12aefc93'],
 ];
 // </precache>
 const URLS = PRECACHE.map(p => p[0]);
@@ -101,6 +101,22 @@ async function fetchRetry(url, tries = 4) {
   }
 }
 
+// Updates reuse every file the previous version already holds with the same
+// content hash, so an update downloads only what changed (KBs, not ~49 MB) and
+// finishes before iOS suspends a closed Home Screen app.
+const shortHash = async buf => [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))].slice(0, 8).map(b => b.toString(16).padStart(2, '0')).join('');
+async function fromOldCache(url, hash) {
+  if (!hash) return null;
+  for (const k of await caches.keys()) {
+    if (k === VERSION || !k.startsWith('lens-')) continue;
+    const old = await (await caches.open(k)).match(url);
+    if (!old) continue;
+    const buf = await old.arrayBuffer();
+    if ((await shortHash(buf)) === hash) return new Response(buf, { status: 200, statusText: 'OK', headers: old.headers });
+  }
+  return null;
+}
+
 self.addEventListener('install', e => {
   e.waitUntil((async () => {
     const cache = await caches.open(VERSION);
@@ -109,8 +125,8 @@ self.addEventListener('install', e => {
     // 4 at a time; cache: 'reload' bypasses the HTTP cache so a new version never stores stale files.
     await Promise.all(Array.from({ length: 4 }, async () => {
       while (queue.length) {
-        const [url, size] = queue.shift();
-        await cache.put(url, await fetchRetry(url));
+        const [url, size, hash] = queue.shift();
+        await cache.put(url, (await fromOldCache(url, hash).catch(() => null)) || (await fetchRetry(url)));
         bytes += size;
         if (Date.now() - last > 250 || !queue.length) { last = Date.now(); report({ type: 'progress', bytes, total: TOTAL, version: VERSION }); }
       }

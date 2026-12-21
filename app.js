@@ -101,7 +101,7 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadController) return;
-    if (screen === 'camera') location.reload();
+    if (screen === 'camera') { try { sessionStorage.setItem('lens:updated', '1'); } catch { /* private mode */ } location.reload(); }
     else { pendingReload = true; toast('Lens updated — it’ll refresh when you go back to the camera', 3500); }
   });
   navigator.serviceWorker.addEventListener('message', ({ data }) => { if (data?.type === 'status') onOfflineStatus(data); });
@@ -121,8 +121,10 @@ function onOfflineStatus(d) {
 }
 
 // ============================================================ layout
+const laidOut = { w: 0, h: 0 };
 function layout() {
   const CW = stage.clientWidth, CH = stage.clientHeight;
+  laidOut.w = CW; laidOut.h = CH;
   const safeT = safeTop();
   const ctrlH = $('#controls').offsetHeight;
   const R = RATIOS[S.ratio];
@@ -285,6 +287,8 @@ document.addEventListener('visibilitychange', () => {
     // Long background stints: iOS may have reclaimed the worker's GPU contexts.
     if (Date.now() - hiddenAt > 120000) stopVision();
     if (screen === 'camera') startCamera();
+    // A Home Screen app resumes rather than reloads: check for an update now.
+    navigator.serviceWorker?.getRegistration().then(r => r?.update()).catch(() => {});
   }
 });
 addEventListener('pagehide', () => stopCamera());
@@ -821,6 +825,7 @@ function tick(now) {
   const dt = Math.min(0.1, (now - lastT) / 1000);
   lastT = now;
   if (screen !== 'camera' || !camRunning || !cam.ready) return;
+  if (stage.clientWidth !== laidOut.w || stage.clientHeight !== laidOut.h) layout();
   if (!busy && !snapAnim && visionStatus() === 'ready' && wantsVision() && now - lastSend > analysisInterval(now)) sendFrame(now);
   framer.step(dt, now, { roll, levelKnown, zoom: cam.zoom, moving: now - lastFastAt < 450, dark: lastLuma < 14 });
   drawOverlay(now);
@@ -1326,6 +1331,7 @@ function openSettings() {
 }
 
 // ============================================================ start
+try { if (sessionStorage.getItem('lens:updated')) { sessionStorage.removeItem('lens:updated'); setTimeout(() => toast('Lens updated ✓', 2000), 600); } } catch { /* private mode */ }
 syncChips();
 renderModes();
 renderZoomPills();
