@@ -3,7 +3,7 @@
 // the first visit. VERSION is a content hash, so any change installs a clean
 // new cache and the old one is deleted. Built by tools/build-pages.mjs
 // <precache>
-const VERSION = 'lens-2f49f90832';
+const VERSION = 'lens-8345bf98d9';
 const PRECACHE = [
   ['./', 11450, '1c884021f70f2ecf'],
   ['abrilfatface.woff2', 13128, '804040b2e060e7ed'],
@@ -18,13 +18,13 @@ const PRECACHE = [
   ['borders.js', 1378, '4cc01afb07038eca'],
   ['camera.js', 8665, 'aecfe8d0aaf4c043'],
   ['caveat.woff2', 51068, 'b0dcb468db618149'],
-  ['creative-ui.js', 40083, '94d7e81948caac66'],
-  ['creative.js', 44247, 'cf608aeb4a21392c'],
+  ['creative-ui.js', 43062, 'be72c1e3cefebc55'],
+  ['creative.js', 52065, '950cf8eedbef1ff1'],
   ['curves.js', 4998, 'b93b7d50be60d049'],
   ['db.js', 4598, '0c9a4c691030159c'],
   ['debug.js', 2815, 'c3566bcd1c9aeea3'],
   ['diag.js', 801, '1946d66b75b8bd01'],
-  ['editor.js', 55046, '2f7b5a6da2d11d3d'],
+  ['editor.js', 55092, '82215d449f2517a7'],
   ['efficientdet_lite0.tflite', 4602795, '0720bf247bd76e65'],
   ['enhance.js', 2799, 'be60f637ec110bf7'],
   ['face_landmarker.task', 3758596, '64184e229b263107'],
@@ -33,7 +33,7 @@ const PRECACHE = [
   ['fonts.js', 2071, '6617a89accac2943'],
   ['frames.js', 3475, 'a889a6a8065168d2'],
   ['framing.js', 6370, 'fd4f944a1183dad7'],
-  ['gl.js', 34855, '7a7bb8f513960a3b'],
+  ['gl.js', 35386, '475f08a1340f1f48'],
   ['icon-180.png', 2241, 'ba97fe5db851a4ac'],
   ['icon-192.png', 2506, '4f7450841e7a54f7'],
   ['icon-512.png', 9313, 'a2144aa9cca0441a'],
@@ -88,7 +88,7 @@ const PRECACHE = [
   ['splash-750x1334.png', 9042, '15537b83d09b21d5'],
   ['splash-828x1792.png', 11863, '1e52058eb830d13e'],
   ['stickers.js', 14701, 'ff905c785b039534'],
-  ['style.css', 56422, 'ad430a4dc08a00e8'],
+  ['style.css', 56922, 'ffbd71965fbb46cc'],
   ['tf-backend-cpu.min.js', 132422, '4f232e90455e04cc'],
   ['tf-core.min.js', 294062, '0924438788ff7da5'],
   ['tf-tflite.min.js', 1219490, '2fb09bf069728bf4'],

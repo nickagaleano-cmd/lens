@@ -2,11 +2,11 @@
 // sticker / text / drawing layers. Everything is drawn from the edit settings,
 // with positions and sizes relative to the picture, so the screen preview and a
 // full-resolution export look the same and stay re-editable forever.
-import { makeCanvas, freeCanvas, fmtDate, clamp } from './util.js';
+import { makeCanvas, freeCanvas, clamp } from './util.js';
 import { STICKERS } from './stickers.js';
 import { fontCss, loadFont, fontReady } from './fonts.js';
 import { kvGet, unpack } from './db.js';
-import { settingsLine, presetName, idNumber } from './borders.js';
+import { presetName, idNumber } from './borders.js';
 
 const MAX_AREA = 16.7e6; // iOS Safari canvas limit
 
@@ -27,33 +27,30 @@ export function sizeDims(size) {
   return s.w ? [s.w, s.h] : null;
 }
 
-export const FRAME_CATS = [['classic', 'Classic'], ['film', 'Film'], ['editorial', 'Editorial'], ['texture', 'Color & texture']];
-// pad: border as a fraction of the photo's short side (or [top, right, bottom, left]).
-// color: true when the colour picker changes it (ink: it colours the text/line, not the paper).
+export const FRAME_CATS = [['classic', 'Classic'], ['film', 'Film'], ['editorial', 'Editorial'], ['texture', 'Paper']];
+// Soft, natural tones instead of pure white / black.
+export const TONE = { offwhite: '#f4f1ea', charcoal: '#1c1c1e' };
+// pad: border as a fraction of the photo's short side, or [top, right, bottom, left].
+// color: the colour picker changes the border (ink: it colours the text instead).
+// hairline: the 1-px inner line is on by default. stroke/gap: a default outline
+// (gap = its distance from the photo, as a fraction of the border). line: false
+// hides the outline controls. film: sprocket bands follow the photo's long side.
 export const FRAMES = [
   { id: 'none', name: 'None', cat: 'classic', pad: 0 },
-  { id: 'white', name: 'White', cat: 'classic', pad: 0.05, bg: '#fbfbf8', color: true },
-  { id: 'black', name: 'Black', cat: 'classic', pad: 0.05, bg: '#0a0a0a', color: true },
-  { id: 'thin', name: 'Thin', cat: 'classic', pad: 0.016, bg: '#fbfbf8', color: true },
-  { id: 'thick', name: 'Thick', cat: 'classic', pad: 0.13, bg: '#fbfbf8', color: true },
-  { id: 'rounded', name: 'Rounded', cat: 'classic', pad: 0.06, bg: '#fbfbf8', color: true, radius: 45 },
-  { id: 'float', name: 'Floating', cat: 'classic', pad: 0.1, bg: '#e8e4dc', color: true, radius: 8, shadow: 60 },
-  { id: 'polaroid', name: 'Polaroid', cat: 'film', pad: [0.06, 0.06, 0.27, 0.06], bg: '#f3f0e8', color: true },
-  { id: 'instant', name: 'Instant', cat: 'film', pad: [0.09, 0.075, 0.25, 0.075], bg: '#fffdf7', color: true },
-  { id: 'film35', name: '35mm strip', cat: 'film', pad: [0.13, 0.035, 0.13, 0.035], bg: '#100e0c' },
-  { id: 'negative', name: 'Negative', cat: 'film', pad: [0.13, 0.035, 0.13, 0.035], bg: '#2e1708' },
-  { id: 'contact', name: 'Contact sheet', cat: 'film', pad: [0.15, 0.42, 0.17, 0.42], bg: '#0d0d0d' },
-  { id: 'magazine', name: 'Magazine', cat: 'editorial', pad: 0, ink: '#ffffff', color: true },
-  { id: 'mat', name: 'Gallery mat', cat: 'editorial', pad: 0.2, bg: '#f4f1ea', color: true },
-  { id: 'date', name: 'Date stamp', cat: 'editorial', pad: 0, ink: '#ff8a1f', color: true },
-  { id: 'specs', name: 'Specs', cat: 'editorial', pad: [0.05, 0.05, 0.22, 0.05], bg: '#fbfbf8' },
-  { id: 'paper', name: 'Paper', cat: 'texture', pad: 0.08, bg: '#f2ecdf', color: true },
-  { id: 'linen', name: 'Linen', cat: 'texture', pad: 0.09, bg: '#e6dfd0', color: true },
-  { id: 'gradient', name: 'Gradient', cat: 'texture', pad: 0.08, bg: '#ff7eb3', color: true },
-  { id: 'blur', name: 'Blurred photo', cat: 'texture', pad: 0.09, shadow: 40 },
-  { id: 'kraft', name: 'Scrapbook', cat: 'texture', pad: 0.1, bg: '#b98d5c', color: true },
-  { id: 'neon', name: 'Neon', cat: 'texture', pad: 0.08, bg: '#0a0a12', ink: '#ff2fd0', color: true },
-  { id: 'deckle', name: 'Deckle edge', cat: 'texture', pad: 0.09, bg: '#f6f1e4', color: true },
+  { id: 'white', name: 'White', cat: 'classic', pad: 0.045, bg: TONE.offwhite, color: true, hairline: true },
+  { id: 'black', name: 'Charcoal', cat: 'classic', pad: 0.045, bg: TONE.charcoal, color: true },
+  { id: 'thin', name: 'Keyline', cat: 'classic', pad: 0.07, bg: TONE.offwhite, color: true, stroke: 4, gap: 0.42 },
+  { id: 'rounded', name: 'Rounded', cat: 'classic', pad: 0.05, bg: TONE.offwhite, color: true, radius: 30 },
+  { id: 'float', name: 'Floating', cat: 'classic', pad: 0.085, bg: '#e9e5dd', color: true, shadow: 55, radius: 3, grain: 0.18 },
+  { id: 'polaroid', name: 'Instant', cat: 'film', pad: [0.055, 0.055, 0.19, 0.055], bg: '#f3f0e8', color: true, hairline: true, grain: 0.22 },
+  { id: 'film35', name: '35mm film', cat: 'film', film: true, bg: '#141312', line: false },
+  { id: 'mat', name: 'Gallery mat', cat: 'editorial', pad: [0.15, 0.15, 0.185, 0.15], bg: '#f2efe8', color: true, grain: 0.25 },
+  { id: 'specs', name: 'Specs', cat: 'editorial', pad: [0.05, 0.05, 0.17, 0.05], bg: '#f7f5f0', color: true, hairline: true },
+  { id: 'date', name: 'Date stamp', cat: 'editorial', pad: 0, ink: '#ff8a2a', color: true, line: false },
+  { id: 'paper', name: 'Fine paper', cat: 'texture', pad: 0.07, bg: '#eee8db', color: true, hairline: true },
+  { id: 'linen', name: 'Linen', cat: 'texture', pad: 0.075, bg: '#e3dccd', color: true, hairline: true },
+  { id: 'deckle', name: 'Deckle print', cat: 'texture', pad: 0.1, bg: '#f3efe6', color: true },
+  { id: 'blur', name: 'Blurred photo', cat: 'texture', pad: 0.085, shadow: 40 },
 ];
 export const frameById = id => FRAMES.find(f => f.id === id) || FRAMES[0];
 export const FRAME_COUNT = FRAMES.length - 1;
@@ -74,12 +71,47 @@ const hex = c => { const n = parseInt(c.slice(1), 16); return [(n >> 16) & 255, 
 const rgba = (c, a) => { const [r, g, b] = hex(c); return `rgba(${r},${g},${b},${a})`; };
 export const lumOf = c => { const [r, g, b] = hex(c); return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255; };
 export const contrastInk = c => (lumOf(c) > 0.6 ? '#111111' : '#ffffff');
-function shiftHue(c, deg) {
-  let [r, g, b] = hex(c).map(v => v / 255);
+const toHex = (r, g, b) => '#' + [r, g, b].map(v => Math.round(Math.max(0, Math.min(255, v))).toString(16).padStart(2, '0')).join('');
+function rgbHsl(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
   const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
-  let h = 0, s = 0;
-  if (d) { s = d / (1 - Math.abs(2 * l - 1)); h = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4; h *= 60; }
-  return `hsl(${(h + deg + 360) % 360},${Math.round(s * 100)}%,${Math.round(l * 100)}%)`;
+  if (!d) return [0, 0, l];
+  const s = d / (1 - Math.abs(2 * l - 1)), h = mx === r ? ((g - b) / d + 6) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [h * 60, s, l];
+}
+function hslHex(h, s, l) {
+  const c = (1 - Math.abs(2 * l - 1)) * s, x = c * (1 - Math.abs(((h / 60) % 2) - 1)), m = l - c / 2;
+  const [r, g, b] = h < 60 ? [c, x, 0] : h < 120 ? [x, c, 0] : h < 180 ? [0, c, x] : h < 240 ? [0, x, c] : h < 300 ? [x, 0, c] : [c, 0, x];
+  return toHex((r + m) * 255, (g + m) * 255, (b + m) * 255);
+}
+// Border / outline colours that suit the photo: soft light and deep tones of its
+// main colours, a matching neutral, and one muted accent.
+export function photoTones(src) {
+  const N = 40, c = makeCanvas(N, N), g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(src, 0, 0, N, N);
+  const d = g.getImageData(0, 0, N, N).data; freeCanvas(c);
+  const bins = Array.from({ length: 12 }, () => ({ w: 0, h: 0, s: 0 }));
+  let ar = 0, ag = 0, ab = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    ar += d[i]; ag += d[i + 1]; ab += d[i + 2];
+    const [h, s, l] = rgbHsl(d[i], d[i + 1], d[i + 2]);
+    if (s < 0.12 || l < 0.1 || l > 0.92) continue;
+    const b = bins[Math.floor(h / 30) % 12], w = s * (1 - Math.abs(l - 0.5));
+    b.w += w; b.h += h * w; b.s += s * w;
+  }
+  const n = d.length / 4, [nh, ns] = rgbHsl(ar / n, ag / n, ab / n);
+  const top = [];
+  for (const b of bins.filter(x => x.w > 0.5).sort((a, b) => b.w - a.w)) { // distinct hues only
+    const h = b.h / b.w;
+    if (top.every(([h2]) => Math.min(Math.abs(h - h2), 360 - Math.abs(h - h2)) > 40)) top.push([h, b.s / b.w]);
+    if (top.length === 3) break;
+  }
+  const tones = [hslHex(nh, Math.min(ns, 0.14), 0.93)];
+  for (const [h, s] of top.slice(0, 2)) tones.push(hslHex(h, Math.min(s, 0.3), 0.88));
+  tones.push(hslHex(nh, Math.min(ns, 0.12), 0.14));
+  for (const [h, s] of top.slice(0, 2)) tones.push(hslHex(h, Math.min(s, 0.35), 0.2));
+  if (top[0]) tones.push(hslHex(top[0][0], Math.min(Math.max(top[0][1], 0.3), 0.5), 0.5));
+  return [...new Set(tones)];
 }
 function roundRectPath(g, x, y, w, h, r) {
   r = Math.max(0, Math.min(r, w / 2, h / 2));
@@ -92,45 +124,84 @@ const cover = (sw, sh, w, h, px = 0.5, py = 0.5) => {
   return [(sw - cw) * px, (sh - ch) * py, cw, ch];
 };
 // Fast blur that works in Safari (whose canvas `filter` does nothing): shrink, then grow.
+// amount: how many blur "cells" span the output's long side (higher = sharper).
+// The blur is the same share of the picture at any source size, so the small
+// picker thumbnails and the editor preview look like the export.
 export function blurred(src, W, H, amount = 32) {
   let cur = src, cw = src.width, ch = src.height;
-  const target = Math.max(4, Math.round(Math.max(W, H) / amount));
+  const cover = Math.max(W / cw, H / ch); // how the source is scaled to cover W×H
+  const goal = Math.max(4, Math.round((Math.max(cw, ch) * cover * amount) / Math.max(W, H)));
   const tmp = [];
-  while (Math.max(cw, ch) / 2 >= target) {
-    cw = Math.max(1, Math.round(cw / 2)); ch = Math.max(1, Math.round(ch / 2));
-    const c = makeCanvas(cw, ch), g = c.getContext('2d');
-    g.imageSmoothingQuality = 'high'; g.drawImage(cur, 0, 0, cw, ch);
-    tmp.push(c); cur = c;
-  }
-  const up = makeCanvas(Math.min(W, cw * 4), Math.min(H, ch * 4)), ug = up.getContext('2d');
+  const step = (w, h) => { const c = makeCanvas(w, h), g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(cur, 0, 0, w, h); tmp.push(c); cur = c; cw = w; ch = h; };
+  while (Math.max(cw, ch) / 2 > goal) step(Math.max(1, Math.round(cw / 2)), Math.max(1, Math.round(ch / 2)));
+  if (Math.max(cw, ch) > goal) { const k = goal / Math.max(cw, ch); step(Math.max(1, Math.round(cw * k)), Math.max(1, Math.round(ch * k))); }
+  const up = makeCanvas(Math.min(Math.round(W * 1.5), cw * 4), Math.min(Math.round(H * 1.5), ch * 4)), ug = up.getContext('2d');
   ug.imageSmoothingQuality = 'high'; ug.drawImage(cur, 0, 0, up.width, up.height);
-  tmp.forEach(freeCanvas);
+  tmp.forEach(c => c !== up && freeCanvas(c));
   return up;
 }
-const tile = new Map();
-function noiseTile(kind, seed = 7) {
-  if (tile.has(kind)) return tile.get(kind);
-  const N = kind === 'linen' ? 96 : 192, c = makeCanvas(N, N), g = c.getContext('2d'), r = rng(seed);
-  if (kind === 'linen') {
-    for (let i = 0; i < N; i += 2) {
-      g.fillStyle = `rgba(0,0,0,${0.03 + r() * 0.05})`; g.fillRect(0, i, N, 1);
-      g.fillStyle = `rgba(255,255,255,${0.04 + r() * 0.06})`; g.fillRect(i, 0, 1, N);
-    }
-  } else {
-    const img = g.createImageData(N, N);
-    for (let i = 0; i < img.data.length; i += 4) { const v = r() * 255; img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = kind === 'kraft' ? 34 : 22; }
+// ---- fine textures, drawn 1:1 at the output resolution (never stretched)
+// Two noise tiles with co-prime sizes overlap, so the pattern never visibly repeats.
+const tiles = new Map();
+function tileOf(key, make) { if (!tiles.has(key)) tiles.set(key, make()); return tiles.get(key); }
+function grainTile(N, seed) {
+  return tileOf(`grain${N}`, () => {
+    const c = makeCanvas(N, N), g = c.getContext('2d'), img = g.createImageData(N, N), r = rng(seed);
+    for (let i = 0; i < img.data.length; i += 4) { const v = 128 + (r() + r() + r() - 1.5) * 70; img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 255; }
     g.putImageData(img, 0, 0);
-    g.strokeStyle = kind === 'kraft' ? 'rgba(60,35,10,.25)' : 'rgba(120,100,70,.18)'; g.lineWidth = 0.6;
-    for (let i = 0; i < 40; i++) { const x = r() * N, y = r() * N, a = r() * Math.PI; g.beginPath(); g.moveTo(x, y); g.quadraticCurveTo(x + Math.cos(a) * 6, y + Math.sin(a) * 6 + 3, x + Math.cos(a) * 12, y + Math.sin(a) * 12); g.stroke(); }
-  }
-  tile.set(kind, c);
-  return c;
+    return c;
+  });
 }
-function texture(g, kind, x, y, w, h, u) {
-  const p = g.createPattern(noiseTile(kind), 'repeat');
-  const k = Math.max(0.5, u / 900);
-  p.setTransform?.(new DOMMatrix([k, 0, 0, k, 0, 0]));
-  g.save(); g.fillStyle = p; g.fillRect(x, y, w, h); g.restore();
+// Fine film/paper grain: soft-light, so it works on any colour without tinting it.
+function grain(g, x, y, w, h, amount) {
+  if (amount <= 0) return;
+  g.save(); g.globalCompositeOperation = 'soft-light';
+  g.globalAlpha = amount; g.fillStyle = g.createPattern(grainTile(257, 11), 'repeat'); g.fillRect(x, y, w, h);
+  g.globalAlpha = amount * 0.6; g.fillStyle = g.createPattern(grainTile(331, 29), 'repeat'); g.fillRect(x, y, w, h);
+  g.restore();
+}
+// Very low-frequency mottling (real paper is never perfectly even).
+function mottle(g, x, y, w, h, amount, seed) {
+  const n = 9, c = makeCanvas(n, n), cg = c.getContext('2d'), img = cg.createImageData(n, n), r = rng(seed + 5);
+  for (let i = 0; i < img.data.length; i += 4) { const v = 128 + (r() - 0.5) * 90; img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 255; }
+  cg.putImageData(img, 0, 0);
+  g.save(); g.globalCompositeOperation = 'soft-light'; g.globalAlpha = amount; g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  g.drawImage(c, 0.5, 0.5, n - 1, n - 1, x, y, w, h); g.restore(); freeCanvas(c);
+}
+// Sparse paper fibres, sized for the output (px = pixels per 1080-scale pixel).
+function fibres(g, x, y, w, h, px, seed) {
+  const N = 509 * px, t = tileOf(`fib${px}`, () => {
+    const c = makeCanvas(N, N), tg = c.getContext('2d'), r = rng(seed + 17);
+    tg.lineCap = 'round';
+    for (let i = 0; i < 70; i++) {
+      const fx = r() * N, fy = r() * N, a = r() * Math.PI * 2, len = (5 + r() * 14) * px, bend = (r() - 0.5) * 6 * px;
+      tg.strokeStyle = r() < 0.6 ? `rgba(110,92,62,${0.10 + r() * 0.08})` : `rgba(255,255,255,${0.25 + r() * 0.2})`;
+      tg.lineWidth = (0.5 + r() * 0.5) * px;
+      tg.beginPath(); tg.moveTo(fx, fy);
+      tg.quadraticCurveTo(fx + Math.cos(a) * len * 0.5 - Math.sin(a) * bend, fy + Math.sin(a) * len * 0.5 + Math.cos(a) * bend, fx + Math.cos(a) * len, fy + Math.sin(a) * len);
+      tg.stroke();
+    }
+    return c;
+  });
+  g.save(); g.globalAlpha = 0.55; g.fillStyle = g.createPattern(t, 'repeat'); g.fillRect(x, y, w, h); g.restore();
+}
+// Linen: irregular warp and weft threads (two 1-px-thick tiles with co-prime lengths).
+function linen(g, x, y, w, h, px, seed) {
+  const pitch = 3 * px, make = (len, vertical, sd) => tileOf(`lin${vertical ? 'v' : 'h'}${px}`, () => {
+    const c = vertical ? makeCanvas(len, 1) : makeCanvas(1, len), tg = c.getContext('2d'), img = tg.createImageData(c.width, c.height), r = rng(sd);
+    let b = 128;
+    for (let i = 0; i < len; i++) {
+      if (i % pitch === 0) b = 128 + (r() - 0.5) * 56;
+      const v = i % pitch === pitch - 1 ? 128 - 20 : b;
+      img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = v; img.data[i * 4 + 3] = 255;
+    }
+    tg.putImageData(img, 0, 0);
+    return c;
+  });
+  g.save(); g.globalCompositeOperation = 'soft-light'; g.globalAlpha = 0.38;
+  g.fillStyle = g.createPattern(make(241 * pitch, false, seed + 1), 'repeat'); g.fillRect(x, y, w, h);
+  g.fillStyle = g.createPattern(make(239 * pitch, true, seed + 2), 'repeat'); g.fillRect(x, y, w, h);
+  g.restore();
 }
 
 // ============================================================ effects
@@ -208,7 +279,7 @@ export function applyFx(src, fx, seed = 1) {
       p[i] *= k; p[i + 1] *= k; p[i + 2] *= k;
     }
     sg.putImageData(img, 0, 0);
-    const b = blurred(sm, sw, sh, 6);
+    const b = blurred(sm, sw, sh, 24);
     g.globalCompositeOperation = 'screen';
     g.globalAlpha = Math.min(1, (fx.glow / 100) * 1.4); g.drawImage(b, 0, 0, W, H);
     g.globalAlpha = 1; g.globalCompositeOperation = 'source-over';
@@ -256,256 +327,307 @@ export function applyFx(src, fx, seed = 1) {
 }
 
 // ============================================================ frames
-const padsOf = (F, f, u) => {
-  const p = Array.isArray(F.pad) ? F.pad : [F.pad, F.pad, F.pad, F.pad], k = (f.size ?? 100) / 100;
+// Real 135 film, in millimetres across a 24-mm-high frame: 5.5 mm of film each
+// side of the picture, KS perforations 2.79 × 1.98 mm at a 4.75 mm pitch, 2 mm in.
+const FILM = { band: 5.5 / 24, ends: 0.06, perfIn: 2.01, perfW: 2.79, perfL: 1.98, pitch: 4.75 };
+const padsOf = (F, f, u, portrait = false) => {
+  let p;
+  if (F.film) p = portrait ? [FILM.ends, FILM.band, FILM.ends, FILM.band] : [FILM.band, FILM.ends, FILM.band, FILM.ends];
+  else p = Array.isArray(F.pad) ? F.pad : [F.pad, F.pad, F.pad, F.pad];
+  const k = (f.size ?? 100) / 100;
   return p.map(v => v * u * k);
 };
-const frameColor = (F, f) => (F.color && f.color) || F.bg || '#ffffff';
+const frameColor = (F, f) => (F.color && f.color) || F.bg || TONE.offwhite;
 const inkColor = (F, f) => (F.color && f.color) || F.ink || '#ffffff';
+export const frameHairline = (F, f) => F.line !== false && (f.hairline ?? !!F.hairline);
+export const frameStroke = (F, f) => (F.line === false ? 0 : f.stroke ?? F.stroke ?? 0);
 
-// Draws background + frame + photo in a W×H canvas; the photo goes in `win`.
-// drawPhoto(g, rect) paints the photo into a rectangle.
+// The photo window on a W×H canvas that the frame fills (Instagram "Fill"). Border
+// widths are fractions of the window's short side — the same as on the photo's
+// own canvas — and land on whole pixels so the photo edge is crisp.
+function fillLayout(F, f, W, H) {
+  if (F.id === 'none') return { x: 0, y: 0, w: W, h: H };
+  const [t, r, b, l] = padsOf(F, f, 1, H > W);
+  const u = Math.min(W / (1 + l + r), H / (1 + t + b));
+  const T = Math.round(t * u), R = Math.round(r * u), B = Math.round(b * u), L = Math.round(l * u);
+  return { x: L, y: T, w: Math.max(1, W - L - R), h: Math.max(1, H - T - B) };
+}
+// The frame around the photo at its own size (scale k), in whole pixels.
+function naturalLayout(F, f, pw, ph, k = 1) {
+  const [t, r, b, l] = padsOf(F, f, Math.min(pw, ph), ph > pw).map(v => Math.round(v * k));
+  const w = Math.max(1, Math.round(pw * k)), h = Math.max(1, Math.round(ph * k));
+  return { W: l + w + r, H: t + h + b, win: { x: l, y: t, w, h } };
+}
+
+// Soft, natural shadow: a wide faint ambient shadow plus a tight contact shadow.
+// The casting shape is a hair smaller than the photo, which covers it fully
+// (so no dark fringe shows at the photo's anti-aliased edge).
+function softShadow(g, rect, radius, u, amount) {
+  const a = amount / 100, i = 1.5;
+  g.save(); g.fillStyle = '#000';
+  for (const [alpha, blur, dy] of [[0.17 * a, u * (0.035 + 0.06 * a), u * 0.022 * a], [0.13 * a, u * 0.009, u * 0.004 * a]]) {
+    g.shadowColor = `rgba(0,0,0,${alpha})`; g.shadowBlur = blur; g.shadowOffsetX = 0; g.shadowOffsetY = dy;
+    roundRectPath(g, rect.x + i, rect.y + i, rect.w - 2 * i, rect.h - 2 * i, Math.max(0, radius - i)); g.fill();
+  }
+  g.restore();
+}
+// Letter-spaced text (canvas letterSpacing isn't in every Safari).
+function tracked(g, text, x, y, track, align = 'left') {
+  const ch = [...text], ws = ch.map(c => g.measureText(c).width);
+  const total = ws.reduce((a, b) => a + b, 0) + track * (ch.length - 1);
+  let cx = align === 'right' ? x - total : align === 'center' ? x - total / 2 : x;
+  const prev = g.textAlign; g.textAlign = 'left';
+  ch.forEach((c, i) => { g.fillText(c, cx, y); cx += ws[i] + track; });
+  g.textAlign = prev;
+  return total;
+}
+const trackedWidth = (g, text, track) => [...text].reduce((a, c) => a + g.measureText(c).width, 0) + track * ([...text].length - 1);
+const SANS = '-apple-system, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif';
+const MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
+
+// Draws background + frame + photo in a W×H canvas; the photo goes in `win`
+// (whole pixels). drawPhoto(g, rect) paints the photo into a rectangle.
 function paintFrame(g, W, H, win, F, f, drawPhoto, photo, info) {
-  const u = Math.min(win.w, win.h) || 1, col = frameColor(F, f);
-  const radius = ((f.radius ?? F.radius ?? 0) / 100) * 0.16 * u;
-  const shadow = f.shadow ?? F.shadow ?? 0;
+  const u = Math.min(win.w, win.h) || 1, col = frameColor(F, f), light = lumOf(col) > 0.5;
+  const px = info.px || Math.max(1, Math.round(Math.min(W, H) / 1080));
+  const radius = Math.round(((f.radius ?? F.radius ?? 0) / 100) * 0.12 * u);
+  const shadow = F.line === false && !F.film ? 0 : f.shadow ?? F.shadow ?? 0;
   g.save();
   // ---- background
   if (F.id === 'blur') {
-    const b = blurred(photo, W, H, 24), [sx, sy, sw, sh] = cover(b.width, b.height, W, H);
+    const b = blurred(photo, W, H, 30), [sx, sy, sw, sh] = cover(b.width, b.height, W, H);
     g.drawImage(b, sx, sy, sw, sh, 0, 0, W, H); freeCanvas(b);
-    g.fillStyle = 'rgba(0,0,0,.12)'; g.fillRect(0, 0, W, H);
-  } else if (F.id === 'gradient') {
-    const gr = g.createLinearGradient(0, 0, W, H);
-    gr.addColorStop(0, col); gr.addColorStop(1, shiftHue(col, 55));
-    g.fillStyle = gr; g.fillRect(0, 0, W, H);
-  } else if (F.id === 'deckle') {
-    g.fillStyle = '#1c1b19'; g.fillRect(0, 0, W, H);
-    const r = rng(info.seed + 3), e = u * 0.018, step = u * 0.012;
-    g.beginPath();
-    const edge = (x0, y0, x1, y1) => { const n = Math.max(2, Math.round(Math.hypot(x1 - x0, y1 - y0) / step)); for (let i = 0; i <= n; i++) { const t = i / n; g.lineTo(x0 + (x1 - x0) * t + (r() - 0.5) * e * 0.6, y0 + (y1 - y0) * t + (r() - 0.5) * e * 0.6); } };
-    g.moveTo(e, e); edge(e, e, W - e, e); edge(W - e, e, W - e, H - e); edge(W - e, H - e, e, H - e); edge(e, H - e, e, e);
-    g.closePath(); g.fillStyle = col; g.fill();
-    texture(g, 'paper', 0, 0, W, H, u);
-  } else if (F.bg || F.color) {
+    g.fillStyle = 'rgba(0,0,0,.06)'; g.fillRect(0, 0, W, H);
+    grain(g, 0, 0, W, H, 0.12);
+  } else if (F.id === 'deckle') drawDeckle(g, W, H, win, u, col, px, info.seed);
+  else if (F.film) { g.fillStyle = F.bg; g.fillRect(0, 0, W, H); grain(g, 0, 0, W, H, 0.25); }
+  else if (F.bg || F.color) {
     g.fillStyle = col; g.fillRect(0, 0, W, H);
-    if (F.id === 'paper') texture(g, 'paper', 0, 0, W, H, u);
-    if (F.id === 'linen') texture(g, 'linen', 0, 0, W, H, u);
-    if (F.id === 'kraft') texture(g, 'kraft', 0, 0, W, H, u);
-    if (F.id === 'instant') { const gr = g.createLinearGradient(0, 0, W, H); gr.addColorStop(0, 'rgba(255,255,255,.5)'); gr.addColorStop(1, 'rgba(0,0,0,.05)'); g.fillStyle = gr; g.fillRect(0, 0, W, H); }
+    if (F.id === 'paper') { mottle(g, 0, 0, W, H, 0.35, info.seed); fibres(g, 0, 0, W, H, px, info.seed); grain(g, 0, 0, W, H, 0.3); }
+    else if (F.id === 'linen') { mottle(g, 0, 0, W, H, 0.3, info.seed); linen(g, 0, 0, W, H, px, info.seed); grain(g, 0, 0, W, H, 0.2); }
+    else if (F.id === 'polaroid') {
+      const gr = g.createLinearGradient(0, 0, 0, H); gr.addColorStop(0, 'rgba(255,255,255,.22)'); gr.addColorStop(1, 'rgba(0,0,0,.025)');
+      g.fillStyle = gr; g.fillRect(0, 0, W, H); grain(g, 0, 0, W, H, F.grain);
+    } else if (F.grain) grain(g, 0, 0, W, H, F.grain);
   }
   // ---- under the photo
-  if (F.id === 'film35' || F.id === 'negative') drawSprockets(g, W, H, win, u, F.id === 'negative' ? '#e9a46a' : '#e7e1d4');
-  if (F.id === 'mat') drawMat(g, W, H, win, u, col);
-  if (F.id === 'contact') drawContact(g, W, H, win, u, drawPhoto, info);
-  if (F.id === 'neon') {
-    const ink = inkColor(F, f), gap = u * 0.022;
-    g.save(); g.strokeStyle = ink; g.shadowColor = ink; g.lineWidth = u * 0.009;
-    for (const blur of [u * 0.06, u * 0.025]) { g.shadowBlur = blur; roundRectPath(g, win.x - gap, win.y - gap, win.w + gap * 2, win.h + gap * 2, radius + gap); g.stroke(); }
-    g.shadowBlur = 0; g.strokeStyle = 'rgba(255,255,255,.85)'; g.lineWidth = u * 0.003; g.stroke();
-    g.restore();
-  }
-  // ---- the photo (rounded corners, shadow)
-  if (shadow > 0) {
-    g.save();
-    g.shadowColor = `rgba(0,0,0,${0.22 + (shadow / 100) * 0.38})`;
-    g.shadowBlur = (shadow / 100) * 0.07 * u; g.shadowOffsetY = (shadow / 100) * 0.025 * u;
-    g.fillStyle = '#000'; roundRectPath(g, win.x, win.y, win.w, win.h, radius); g.fill();
-    g.restore();
-  }
+  if (shadow > 0) softShadow(g, win, radius, u, shadow);
+  // ---- the photo (whole-pixel window, smooth anti-aliased corners)
   g.save();
   if (radius > 0) { roundRectPath(g, win.x, win.y, win.w, win.h, radius); g.clip(); }
-  if (F.id === 'negative') drawNegative(g, win, drawPhoto);
-  else drawPhoto(g, win);
-  if (F.id === 'instant' || F.id === 'polaroid') { // slight inset shade
-    const gr = g.createLinearGradient(win.x, win.y, win.x, win.y + win.h * 0.12);
-    gr.addColorStop(0, 'rgba(0,0,0,.10)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
-    g.fillStyle = gr; g.fillRect(win.x, win.y, win.w, win.h);
-  }
+  drawPhoto(g, win);
+  if (F.id === 'polaroid') innerShade(g, win, u, 0.07);
+  if (F.id === 'mat') innerShade(g, win, u, 0.16);
+  if (frameHairline(F, f)) hairline(g, win, radius, px, light ? 'rgba(20,18,15,.16)' : 'rgba(255,255,255,.16)');
   g.restore();
-  // ---- on top
-  if (F.id === 'polaroid') {
-    g.fillStyle = '#8b867c';
-    g.font = fontReady('caveat') ? fontCss('caveat', u * 0.075) : `italic ${u * 0.045}px Georgia, serif`;
-    g.textAlign = 'right'; g.textBaseline = 'middle';
-    g.fillText(fmtDate(info.rec.created, false), win.x + win.w - u * 0.02, win.y + win.h + (H - win.y - win.h) * 0.5);
+  // ---- around / on top
+  if (F.id === 'mat') drawBevel(g, win, u, px);
+  const sw = frameStroke(F, f);
+  if (sw > 0) {
+    const pads = [win.y, W - win.x - win.w, H - win.y - win.h, win.x], gapPx = Math.round((F.gap ?? 0) * Math.min(...pads));
+    drawOutline(g, win, radius, gapPx, Math.max(px, Math.round((sw / 100) * 0.03 * u)), f.strokeColor || (light ? '#3a3835' : '#ebe6da'));
   }
-  if (F.id === 'instant') {
-    g.fillStyle = 'rgba(0,0,0,.18)'; g.font = `600 ${u * 0.028}px ui-monospace, Menlo, monospace`;
-    g.textAlign = 'right'; g.textBaseline = 'middle';
-    g.fillText('lens · instant', win.x + win.w, win.y + win.h + (H - win.y - win.h) * 0.62);
-  }
-  if (F.id === 'film35' || F.id === 'negative') drawFilmText(g, W, H, win, u, info, F.id === 'negative');
-  if (F.id === 'kraft') drawTapes(g, win, u, info.seed);
-  if (F.id === 'specs') drawSpecs(g, W, H, win, u, info);
-  if (F.id === 'magazine') drawMagazine(g, W, H, u, inkColor(F, f), (f.size ?? 100) / 100, info);
+  if (F.film) drawFilm(g, W, H, win, info);
+  if (F.id === 'specs') drawSpecs(g, W, H, win, u, col, info);
   if (F.id === 'date') drawDate(g, win, u, inkColor(F, f), (f.size ?? 100) / 100, info);
   g.restore();
 }
-
-function drawSprockets(g, W, H, win, u, col) {
-  const holeW = u * 0.032, holeH = u * 0.048, gap = u * 0.072, r = u * 0.008;
-  g.fillStyle = col;
-  const t = win.y, b = H - win.y - win.h;
-  for (const y of [t * 0.42 - holeH / 2, win.y + win.h + b * 0.58 - holeH / 2]) {
-    for (let x = gap / 2; x < W - holeW; x += gap) { roundRectPath(g, x, y, holeW, holeH, r); g.fill(); }
-  }
+// A soft shade inside the photo's top & left edges (the print sits slightly below the border).
+function innerShade(g, win, u, a) {
+  const d = Math.max(2, u * 0.014);
+  let gr = g.createLinearGradient(0, win.y, 0, win.y + d); gr.addColorStop(0, `rgba(0,0,0,${a})`); gr.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = gr; g.fillRect(win.x, win.y, win.w, d);
+  gr = g.createLinearGradient(win.x, 0, win.x + d, 0); gr.addColorStop(0, `rgba(0,0,0,${a * 0.6})`); gr.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = gr; g.fillRect(win.x, win.y, d, win.h);
 }
-function drawFilmText(g, W, H, win, u, info, neg) {
-  const n = idNumber(info.rec.id);
-  g.fillStyle = neg ? '#ffb37a' : '#e8963a';
-  g.font = `600 ${u * 0.026}px ui-monospace, Menlo, monospace`;
-  g.textBaseline = 'middle';
-  g.textAlign = 'left'; g.fillText(neg ? 'LENS NEG 200' : 'LENS 400', win.x + u * 0.02, win.y * 0.86);
-  g.textAlign = 'right'; g.fillText(`▸ ${n}`, win.x + win.w - u * 0.02, win.y * 0.86);
-  g.textAlign = 'center'; g.fillText(`${n}      ${n}A`, win.x + win.w / 2, win.y + win.h + (H - win.y - win.h) * 0.14);
+// 1-px (at 1080) line just inside the photo edge.
+function hairline(g, win, radius, px, color) {
+  g.fillStyle = color;
+  if (radius > 0) { g.strokeStyle = color; g.lineWidth = px; roundRectPath(g, win.x + px / 2, win.y + px / 2, win.w - px, win.h - px, Math.max(0, radius - px / 2)); g.stroke(); return; }
+  g.fillRect(win.x, win.y, win.w, px); g.fillRect(win.x, win.y + win.h - px, win.w, px);
+  g.fillRect(win.x, win.y + px, px, win.h - 2 * px); g.fillRect(win.x + win.w - px, win.y + px, px, win.h - 2 * px);
 }
-function drawNegative(g, win, drawPhoto) {
-  const w = Math.max(1, Math.round(win.w)), h = Math.max(1, Math.round(win.h)), t = makeCanvas(w, h), tg = t.getContext('2d');
-  drawPhoto(tg, { x: 0, y: 0, w, h });
-  tg.globalCompositeOperation = 'difference'; tg.fillStyle = '#fff'; tg.fillRect(0, 0, w, h);
-  tg.globalCompositeOperation = 'multiply'; tg.fillStyle = '#ff9b55'; tg.fillRect(0, 0, w, h);
-  g.drawImage(t, win.x, win.y, win.w, win.h); freeCanvas(t);
-}
-function drawMat(g, W, H, win, u, col) {
-  const band = u * 0.04;
-  g.fillStyle = '#2a2420'; g.fillRect(0, 0, W, band); g.fillRect(0, H - band, W, band); g.fillRect(0, 0, band, H); g.fillRect(W - band, 0, band, H);
-  g.strokeStyle = 'rgba(255,255,255,.12)'; g.lineWidth = u * 0.004; g.strokeRect(band * 0.6, band * 0.6, W - band * 1.2, H - band * 1.2);
-  const bev = u * 0.012;
-  g.fillStyle = lumOf(col) > 0.5 ? '#ffffff' : 'rgba(255,255,255,.35)';
-  g.fillRect(win.x - bev, win.y - bev, win.w + bev * 2, win.h + bev * 2);
-  g.fillStyle = 'rgba(0,0,0,.10)'; g.fillRect(win.x - bev, win.y + win.h, win.w + bev * 2, bev); g.fillRect(win.x + win.w, win.y - bev, bev, win.h + bev * 2);
-}
-function drawContact(g, W, H, win, u, drawPhoto, info) {
-  const gap = u * 0.05, n = idNumber(info.rec.id);
-  for (const dir of [-1, 1]) {
-    const r = { x: win.x + dir * (win.w + gap), y: win.y, w: win.w, h: win.h };
-    g.save(); g.beginPath(); g.rect(0, 0, W, H); g.clip();
-    drawPhoto(g, r); g.fillStyle = 'rgba(0,0,0,.45)'; g.fillRect(r.x, r.y, r.w, r.h);
-    g.restore();
-  }
-  g.fillStyle = '#e8963a'; g.font = `600 ${u * 0.04}px ui-monospace, Menlo, monospace`; g.textBaseline = 'middle'; g.textAlign = 'center';
-  [-1, 0, 1].forEach(k => g.fillText(k ? `${n + k}` : `${n} ▸`, win.x + win.w / 2 + k * (win.w + gap), win.y * 0.55));
-  g.textAlign = 'left'; g.fillText('LENS 400 · CONTACT', win.x - win.w * 0.6, H - (H - win.y - win.h) * 0.45);
-  // red grease-pencil mark around the chosen frame
-  const r = rng(info.seed + 9), m = u * 0.035;
-  g.strokeStyle = 'rgba(230,30,40,.92)'; g.lineWidth = u * 0.018; g.lineCap = 'round'; g.lineJoin = 'round';
-  for (let pass = 0; pass < 2; pass++) {
-    const j = () => (r() - 0.5) * u * 0.025;
-    g.beginPath();
-    g.moveTo(win.x - m + j(), win.y - m + j()); g.lineTo(win.x + win.w + m + j(), win.y - m + j());
-    g.lineTo(win.x + win.w + m + j(), win.y + win.h + m + j()); g.lineTo(win.x - m + j(), win.y + win.h + m + j()); g.closePath(); g.stroke();
-  }
-}
-function drawTapes(g, win, u, seed) {
-  const r = rng(seed + 21);
-  for (const [cx, cy, a] of [[win.x + win.w * 0.12, win.y, -0.55], [win.x + win.w * 0.88, win.y, 0.55], [win.x + win.w * 0.5, win.y + win.h, 0.05]]) {
-    if (cy === win.y + win.h && r() < 0.4) continue;
-    g.save(); g.translate(cx, cy); g.rotate(a + (r() - 0.5) * 0.15);
-    const w = u * 0.3, h = u * 0.085;
-    g.fillStyle = 'rgba(243,231,201,.82)'; g.fillRect(-w / 2, -h / 2, w, h);
-    g.fillStyle = 'rgba(255,255,255,.25)'; g.fillRect(-w / 2, -h / 2, w, h * 0.25);
-    g.restore();
-  }
-}
-function drawSpecs(g, W, H, win, u, { e, rec, dims }) {
-  const m = rec.meta || {};
-  const x0 = win.x, x1 = win.x + win.w, y0 = win.y + win.h, band = H - y0;
-  g.textBaseline = 'alphabetic'; g.fillStyle = '#151515';
-  g.font = `700 ${u * 0.045}px -apple-system, "SF Pro Display", system-ui, sans-serif`;
-  g.textAlign = 'left';
-  g.fillText(e.preset ? `Lens · ${presetName(e.preset)} ${e.strength}` : 'Lens', x0, y0 + band * 0.36);
-  g.textAlign = 'right'; g.font = `500 ${u * 0.03}px -apple-system, system-ui, sans-serif`;
-  g.fillText(fmtDate(rec.created), x1, y0 + band * 0.36);
-  g.textAlign = 'left'; g.fillStyle = '#6d6a64'; g.font = `500 ${u * 0.028}px ui-monospace, Menlo, monospace`;
-  const cam = m.imported ? 'IMPORTED' : `${m.facing === 'user' ? 'FRONT' : 'BACK'}${m.lens === 'ultra' ? ' ULTRA WIDE' : ''}`;
-  const zoom = m.zoom ? `${(+m.zoom).toFixed(1)}×` : '—';
-  g.fillText(`${zoom} · ${m.aspect || 'free'} · ${dims[0]}×${dims[1]} · ${cam}`, x0, y0 + band * 0.6);
-  g.fillText(settingsLine(e).toUpperCase(), x0, y0 + band * 0.8);
-}
-function drawMagazine(g, W, H, u, ink, k, { rec, seed }) {
-  const d = new Date(rec.created);
-  const month = d.toLocaleDateString('en', { month: 'long' }).toUpperCase();
-  g.save();
-  g.fillStyle = ink; g.textAlign = 'center'; g.textBaseline = 'alphabetic';
-  g.shadowColor = 'rgba(0,0,0,.28)'; g.shadowBlur = u * 0.02;
-  let fs = W * 0.3 * k;
-  g.font = fontReady('abrilfatface') ? fontCss('abrilfatface', fs) : `900 ${fs}px Didot, "Bodoni 72", Georgia, serif`;
-  const tw = g.measureText('LENS').width; if (tw > W * 0.86) { fs *= (W * 0.86) / tw; g.font = g.font.replace(/[\d.]+px/, `${fs}px`); }
-  g.fillText('LENS', W / 2, H * 0.03 + fs * 0.82);
-  g.font = `700 ${u * 0.026 * k}px -apple-system, system-ui, sans-serif`;
-  g.fillText(`ISSUE ${idNumber(rec.id, 48)} · ${month} ${d.getFullYear()}`, W / 2, H * 0.03 + fs * 0.98);
-  g.textAlign = 'left';
-  const x = W * 0.06; let y = H * 0.7;
-  g.font = `800 ${u * 0.06 * k}px -apple-system, "SF Pro Display", system-ui, sans-serif`;
-  g.fillText('THE PHOTO', x, y); y += u * 0.065 * k; g.fillText('ISSUE', x, y); y += u * 0.05 * k;
-  g.font = `500 ${u * 0.032 * k}px Georgia, serif`;
-  g.fillText('Moments worth keeping', x, y); y += u * 0.042 * k;
-  g.fillText('+ the light that made them', x, y);
-  g.shadowBlur = 0;
-  // barcode
-  const r = rng(seed + 33), bw = u * 0.16 * k, bh = u * 0.08 * k, bx = W - x - bw, by = H - u * 0.06 - bh;
-  g.fillStyle = '#fff'; g.fillRect(bx - u * 0.01, by - u * 0.01, bw + u * 0.02, bh + u * 0.035);
-  g.fillStyle = '#111';
-  for (let px = 0; px < bw;) { const w = (1 + ((r() * 3) | 0)) * bw * 0.012; if (r() > 0.35) g.fillRect(bx + px, by, w, bh); px += w + bw * 0.012; }
-  g.font = `500 ${u * 0.016 * k}px ui-monospace, Menlo, monospace`; g.textAlign = 'center';
-  g.fillText(String(rec.created).slice(-12), bx + bw / 2, by + bh + u * 0.018);
+// Crisp outline `gap` pixels outside the photo, `w` pixels thick.
+function drawOutline(g, win, radius, gap, w, color) {
+  g.save(); g.fillStyle = g.strokeStyle = color;
+  if (radius > 0) { g.lineWidth = w; const o = gap + w / 2; roundRectPath(g, win.x - o, win.y - o, win.w + 2 * o, win.h + 2 * o, radius + o); g.stroke(); g.restore(); return; }
+  const x = win.x - gap - w, y = win.y - gap - w, ow = win.w + 2 * (gap + w), oh = win.h + 2 * (gap + w);
+  g.fillRect(x, y, ow, w); g.fillRect(x, y + oh - w, ow, w); g.fillRect(x, y + w, w, oh - 2 * w); g.fillRect(x + ow - w, y + w, w, oh - 2 * w);
   g.restore();
+}
+// Mat board: the 45° bevel shows the white core, lit from the top left.
+function drawBevel(g, win, u, px) {
+  const b = Math.max(2 * px, Math.round(u * 0.0085)), x0 = win.x, y0 = win.y, x1 = win.x + win.w, y1 = win.y + win.h;
+  const quad = (pts, c) => { g.fillStyle = c; g.beginPath(); pts.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y))); g.closePath(); g.fill(); };
+  quad([[x0 - b, y0 - b], [x1 + b, y0 - b], [x1, y0], [x0, y0]], '#e2ddd2');
+  quad([[x0 - b, y0 - b], [x0, y0], [x0, y1], [x0 - b, y1 + b]], '#e9e5dc');
+  quad([[x1 + b, y0 - b], [x1 + b, y1 + b], [x1, y1], [x1, y0]], '#f9f8f4');
+  quad([[x0 - b, y1 + b], [x0, y1], [x1, y1], [x1 + b, y1 + b]], '#fdfcfa');
+  g.fillStyle = 'rgba(0,0,0,.05)'; g.fillRect(x0 - b - px, y0 - b - px, win.w + 2 * (b + px), px); // cut line
+}
+// 35 mm strip: perforations and edge print at real proportions, along the photo's long side.
+function drawFilm(g, W, H, win, { rec }) {
+  const vertical = win.x > win.y; // bands left & right
+  const band = vertical ? win.x : win.y, mm = band / 5.5;
+  const len = vertical ? H : W, centre = vertical ? win.y + win.h / 2 : win.x + win.w / 2;
+  const pw = FILM.perfW * mm, pl = FILM.perfL * mm, r = 0.5 * mm, pitch = FILM.pitch * mm;
+  g.fillStyle = '#ece6d8';
+  const first = Math.ceil((-centre - pl) / pitch), last = Math.floor((len - centre) / pitch);
+  for (let i = first; i <= last; i++) {
+    const a = centre + (i + 0.5) * pitch - pl / 2;
+    for (const across of [FILM.perfIn * mm, (vertical ? W : H) - (FILM.perfIn + FILM.perfW) * mm]) {
+      if (vertical) roundRectPath(g, across, a, pw, pl, r); else roundRectPath(g, a, across, pl, pw, r);
+      g.fill();
+    }
+  }
+  // edge print, in the 2 mm between the film edge and the holes (bottom / right edge)
+  const n = idNumber(rec.id), fs = 0.95 * mm, mid = (vertical ? W : H) - FILM.perfIn * mm / 2;
+  g.save();
+  g.fillStyle = 'rgba(232,150,70,.92)'; g.font = `600 ${fs}px ${MONO}`; g.textBaseline = 'middle';
+  if (vertical) { g.translate(mid, 0); g.rotate(Math.PI / 2); } else g.translate(0, mid);
+  const at = (t, p) => tracked(g, t, p * len, 0, fs * 0.12, 'center');
+  at('LENS 400', 0.2); at(`${n}  ▸`, centre / len); at(`${n}A`, 0.78);
+  g.restore();
+}
+// Deckle-edged print on a dark table: soft, irregular torn edge with a gentle shadow.
+function drawDeckle(g, W, H, win, u, col, px, seed) {
+  g.fillStyle = '#242321'; g.fillRect(0, 0, W, H); grain(g, 0, 0, W, H, 0.3);
+  const r = rng(seed + 3), m = Math.min(win.x, win.y) * 0.32, amp = u * 0.0042, step = Math.max(1.5, 2 * px);
+  const noise = n => { const v = Array.from({ length: n + 2 }, () => r() * 2 - 1); return t => { const x = t * n, i = Math.floor(x), f = x - i, s = (1 - Math.cos(f * Math.PI)) / 2; return v[i] * (1 - s) + v[i + 1] * s; }; };
+  const path = new Path2D();
+  // each edge runs between shared corner points; the tear wobbles in between
+  const edge = (x0, y0, x1, y1, nx, ny, first) => {
+    const L = Math.hypot(x1 - x0, y1 - y0), n = Math.max(2, Math.round(L / step));
+    const coarse = noise(Math.max(2, Math.round(L / (u * 0.05)))), fine = noise(Math.max(4, Math.round(L / (u * 0.011))));
+    for (let i = 0; i <= n; i++) {
+      const t = i / n, taper = Math.min(1, Math.min(i, n - i) / (u * 0.012 / step));
+      const d = taper * (amp * (0.7 * coarse(t) + 0.35 * fine(t)) + (r() - 0.5) * px * 0.8);
+      const x = x0 + (x1 - x0) * t + nx * d, y = y0 + (y1 - y0) * t + ny * d;
+      if (first && i === 0) path.moveTo(x, y); else if (i) path.lineTo(x, y);
+    }
+  };
+  const a = m + amp * 1.2;
+  edge(a, a, W - a, a, 0, 1, true); edge(W - a, a, W - a, H - a, -1, 0); edge(W - a, H - a, a, H - a, 0, -1); edge(a, H - a, a, a, 1, 0);
+  path.closePath();
+  g.save(); g.shadowColor = 'rgba(0,0,0,.42)'; g.shadowBlur = u * 0.022; g.shadowOffsetY = u * 0.006; g.fillStyle = col; g.fill(path); g.restore();
+  g.save(); g.clip(path); mottle(g, 0, 0, W, H, 0.3, seed); fibres(g, 0, 0, W, H, px, seed); grain(g, 0, 0, W, H, 0.28); g.restore();
+}
+function drawSpecs(g, W, H, win, u, col, { e, rec, dims }) {
+  const m = rec.meta || {}, light = lumOf(col) > 0.5;
+  const ink = light ? '#1c1c1e' : '#f4f1ea', sub = light ? 'rgba(28,28,30,.52)' : 'rgba(244,241,234,.58)';
+  const x0 = win.x, x1 = win.x + win.w, y0 = win.y + win.h, band = H - y0;
+  const d = new Date(rec.created), p2 = n => String(n).padStart(2, '0');
+  const date = `${d.getDate()} ${d.toLocaleDateString('en', { month: 'short' }).toUpperCase()} ${d.getFullYear()}`;
+  const cam = m.imported ? 'IMPORTED' : `${m.facing === 'user' ? 'FRONT' : 'BACK'}${m.lens === 'ultra' ? ' ULTRA WIDE' : ''}`;
+  const tech = `${m.zoom ? `${(+m.zoom).toFixed(1)}×` : '1×'}  ·  ${m.aspect || 'FREE'}  ·  ${dims[0]}×${dims[1]}  ·  ${cam}`;
+  const look = e.preset ? `${presetName(e.preset)} ${e.strength}` : 'Natural';
+  const px = Math.max(1, Math.min(W, H) / 1080);
+  let s1 = Math.max(u * 0.026, 12.5 * px), s2 = Math.max(u * 0.0175, 9.5 * px); // never below readable sizes
+  const row1 = y0 + Math.min(band * 0.42, u * 0.075), row2 = row1 + s1 * 1.55;
+  g.textBaseline = 'alphabetic';
+  // shrink both rows together if a long line would run into the date
+  const widths = () => {
+    g.font = `600 ${s1}px ${SANS}`; const a = trackedWidth(g, 'LENS', s1 * 0.22); g.font = `400 ${s1}px ${SANS}`; const b = g.measureText(`   ${look}`).width;
+    g.font = `500 ${s1}px ${SANS}`; const c = trackedWidth(g, date, s1 * 0.1);
+    g.font = `500 ${s2}px ${MONO}`; return Math.max(a + b + c, g.measureText(tech).width + g.measureText('00:00').width) + u * 0.06;
+  };
+  const need = widths(); if (need > win.w) { const k = win.w / need; s1 *= k; s2 *= k; }
+  g.fillStyle = ink; g.font = `600 ${s1}px ${SANS}`;
+  const lw = tracked(g, 'LENS', x0, row1, s1 * 0.22);
+  g.fillStyle = sub; g.font = `400 ${s1}px ${SANS}`; g.textAlign = 'left'; g.fillText(`   ${look}`, x0 + lw, row1);
+  g.fillStyle = ink; g.font = `500 ${s1}px ${SANS}`; tracked(g, date, x1, row1, s1 * 0.1, 'right');
+  g.fillStyle = sub; g.font = `500 ${s2}px ${MONO}`; g.textAlign = 'left'; g.fillText(tech, x0, row2);
+  g.textAlign = 'right'; g.fillText(`${p2(d.getHours())}:${p2(d.getMinutes())}`, x1, row2);
+}
+// Film-camera date imprint: seven-segment digits, burnt in with a soft halo.
+const SEGS = { 0: 'abcdef', 1: 'bc', 2: 'abged', 3: 'abgcd', 4: 'fgbc', 5: 'afgcd', 6: 'afgedc', 7: 'abc', 8: 'abcdefg', 9: 'abcdfg' };
+function segPath(text, h) {
+  const w = h * 0.52, t = h * 0.13, gap = t * 0.18, p = new Path2D(), adv = w + h * 0.24;
+  const bar = (x0, y0, x1, y1) => { // a pointed bar from (x0,y0) to (x1,y1)
+    const L = Math.hypot(x1 - x0, y1 - y0), ux = (x1 - x0) / L, uy = (y1 - y0) / L, nx = -uy * t / 2, ny = ux * t / 2;
+    const ax = x0 + ux * gap, ay = y0 + uy * gap, bx = x1 - ux * gap, by = y1 - uy * gap;
+    p.moveTo(ax, ay); p.lineTo(ax + ux * t / 2 + nx, ay + uy * t / 2 + ny); p.lineTo(bx - ux * t / 2 + nx, by - uy * t / 2 + ny);
+    p.lineTo(bx, by); p.lineTo(bx - ux * t / 2 - nx, by - uy * t / 2 - ny); p.lineTo(ax + ux * t / 2 - nx, ay + uy * t / 2 - ny); p.closePath();
+  };
+  let x = 0;
+  for (const ch of text) {
+    if (ch === ' ') { x += adv * 0.55; continue; }
+    if (ch === "'") { bar(x + w * 0.25, h * 0.02, x + w * 0.12, h * 0.3); x += adv * 0.5; continue; }
+    const s = SEGS[ch] || '', h2 = h / 2;
+    const S = { a: [x, 0, x + w, 0], b: [x + w, 0, x + w, h2], c: [x + w, h2, x + w, h], d: [x, h, x + w, h], e: [x, h2, x, h], f: [x, 0, x, h2], g: [x, h2, x + w, h2] };
+    for (const k of s) bar(...S[k]);
+    x += adv;
+  }
+  return { p, width: x - h * 0.24 };
 }
 function drawDate(g, win, u, ink, k, { rec }) {
-  const d = new Date(rec.created), p = n => String(n).padStart(2, '0');
-  const txt = `'${String(d.getFullYear()).slice(2)} ${p(d.getMonth() + 1)} ${p(d.getDate())}`;
+  const d = new Date(rec.created), h = u * 0.042 * k;
+  const { p, width } = segPath(`'${String(d.getFullYear()).slice(2)} ${d.getMonth() + 1} ${String(d.getDate()).padStart(2, ' ')}`.replace(/ {2}/, ' '), h);
   g.save();
-  g.font = fontReady('spacemono') ? fontCss('spacemono', u * 0.055 * k) : `700 ${u * 0.055 * k}px ui-monospace, Menlo, monospace`;
-  g.textAlign = 'right'; g.textBaseline = 'alphabetic';
-  g.fillStyle = ink; g.shadowColor = ink; g.shadowBlur = u * 0.02;
-  const x = win.x + win.w - u * 0.06, y = win.y + win.h - u * 0.06;
-  g.globalAlpha = 0.92; g.fillText(txt, x, y); g.shadowBlur = u * 0.006; g.fillText(txt, x, y);
+  g.translate(win.x + win.w - u * 0.06 - width, win.y + win.h - u * 0.06 - h);
+  g.transform(1, 0, -0.1, 1, h * 0.1, 0); // slight italic, like the real thing
+  g.globalCompositeOperation = 'screen'; // halo: light burnt into the film
+  g.shadowColor = ink; g.shadowBlur = h * 0.6; g.fillStyle = rgbaOf(ink, 0.6); g.fill(p);
+  g.globalCompositeOperation = 'source-over'; // solid core, readable on bright skies and sand
+  g.shadowColor = 'rgba(90,30,0,.35)'; g.shadowBlur = h * 0.08; g.fillStyle = rgbaOf(ink, 0.93); g.fill(p);
+  g.shadowColor = 'transparent'; g.fillStyle = 'rgba(255,236,200,.35)'; g.fill(p);
   g.restore();
 }
+const rgbaOf = (c, a) => (/^#[0-9a-f]{6}$/i.test(c) ? rgba(c, a) : c);
 
 // ============================================================ composition
 // photo (effects already applied) → framed, sized canvas. out: [W, H] to force
 // a pixel size (Instagram exports); otherwise the photo's own resolution.
+// Everything is drawn at the output resolution: nothing is scaled up afterwards.
 export function composeBase(photo, e, rec, dims, { out = null, seed = 1 } = {}) {
   const F = frameById(e.frame.id), f = e.frame, size = e.size;
   const pw = photo.width, ph = photo.height;
-  const info = { e, rec, dims, seed };
-  const natural = () => {
-    if (F.id === 'none') return photo;
-    const u = Math.min(pw, ph), [t, r, b, l] = padsOf(F, f, u);
-    const cw = pw + l + r, ch = ph + t + b, k = Math.min(1, Math.sqrt(MAX_AREA / (cw * ch)));
-    const c = makeCanvas(cw * k, ch * k), g = c.getContext('2d');
-    g.imageSmoothingQuality = 'high'; g.scale(k, k);
-    paintFrame(g, cw, ch, { x: l, y: t, w: pw, h: ph }, F, f, (gg, rc) => gg.drawImage(photo, rc.x, rc.y, rc.w, rc.h), photo, info);
-    return c;
-  };
   const ig = sizeDims(size);
-  if (!ig) return natural();
   // canvas size: forced, or the Instagram shape at the photo's own resolution
   let W, H;
-  if (out) [W, H] = out;
-  else {
-    const a = ig[0] / ig[1], L = Math.max(pw, ph) * (size.id === 'carousel' ? Math.min(size.n, 3) : 1);
-    if (a >= 1) { W = L; H = L / a; } else { H = L; W = L * a; }
-    const k = Math.min(1, Math.sqrt(MAX_AREA / (W * H)));
-    W = Math.round(W * k); H = Math.round(H * k);
+  if (ig) {
+    if (out) [W, H] = out;
+    else {
+      const a = ig[0] / ig[1], L = Math.max(pw, ph) * (size.id === 'carousel' ? Math.min(size.n, 3) : 1);
+      if (a >= 1) { W = L; H = L / a; } else { H = L; W = L * a; }
+      const k = Math.min(1, Math.sqrt(MAX_AREA / (W * H)));
+      W = Math.round(W * k); H = Math.round(H * k);
+    }
+  }
+  const info = { e, rec, dims, seed, px: Math.max(1, Math.round(Math.min(W || pw, H || ph) / 1080)) };
+  // the photo with its frame at scale k, as its own canvas
+  const card = k => {
+    const n = naturalLayout(F, f, pw, ph, k), c = makeCanvas(n.W, n.H), g = c.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    paintFrame(g, n.W, n.H, n.win, F, f, (gg, rc) => gg.drawImage(photo, rc.x, rc.y, rc.w, rc.h), photo, info);
+    return c;
+  };
+  if (!ig) {
+    if (F.id === 'none') return photo;
+    const n = naturalLayout(F, f, pw, ph);
+    const k = Math.min(1, Math.sqrt(MAX_AREA / (n.W * n.H)));
+    info.px = Math.max(1, Math.round(Math.min(n.W, n.H) * k / 1080));
+    return card(k);
   }
   const c = makeCanvas(W, H), g = c.getContext('2d');
   g.imageSmoothingQuality = 'high';
   if (size.fit === 'fit') {
     if (size.bg === 'color') { g.fillStyle = size.color; g.fillRect(0, 0, W, H); }
-    else { const b = blurred(photo, W, H, 28), [sx, sy, sw, sh] = cover(b.width, b.height, W, H); g.drawImage(b, sx, sy, sw, sh, 0, 0, W, H); freeCanvas(b); g.fillStyle = 'rgba(0,0,0,.08)'; g.fillRect(0, 0, W, H); }
-    const card = natural(), m = F.id === 'none' ? 0 : 0.06 * Math.min(W, H);
-    const s = Math.min((W - 2 * m) / card.width, (H - 2 * m) / card.height), cw = card.width * s, ch = card.height * s;
-    if (F.id !== 'none') { g.save(); g.shadowColor = 'rgba(0,0,0,.35)'; g.shadowBlur = Math.min(W, H) * 0.04; g.shadowOffsetY = Math.min(W, H) * 0.012; g.fillStyle = '#000'; g.fillRect((W - cw) / 2, (H - ch) / 2, cw, ch); g.restore(); }
-    g.drawImage(card, (W - cw) / 2, (H - ch) / 2, cw, ch);
-    if (card !== photo) freeCanvas(card);
+    else { const b = blurred(photo, W, H, 36), [sx, sy, sw, sh] = cover(b.width, b.height, W, H); g.drawImage(b, sx, sy, sw, sh, 0, 0, W, H); freeCanvas(b); g.fillStyle = 'rgba(0,0,0,.08)'; g.fillRect(0, 0, W, H); }
+    const m = F.id === 'none' ? 0 : 0.06 * Math.min(W, H), n1 = naturalLayout(F, f, pw, ph);
+    const k = Math.min((W - 2 * m) / n1.W, (H - 2 * m) / n1.H);
+    if (F.id === 'none') {
+      const dw = Math.round(pw * k), dh = Math.round(ph * k);
+      g.drawImage(photo, Math.round((W - dw) / 2), Math.round((H - dh) / 2), dw, dh);
+      return c;
+    }
+    const cd = card(k), x = Math.round((W - cd.width) / 2), y = Math.round((H - cd.height) / 2);
+    softShadow(g, { x, y, w: cd.width, h: cd.height }, 0, Math.min(cd.width, cd.height), 45);
+    g.drawImage(cd, x, y); freeCanvas(cd);
     return c;
   }
   // fill: the frame fills the canvas, the photo covers its window (pan with px/py)
-  const u0 = Math.min(W, H), [t, r, b, l] = F.id === 'none' ? [0, 0, 0, 0] : padsOf(F, f, u0 * 0.92);
-  const win = { x: l, y: t, w: Math.max(1, W - l - r), h: Math.max(1, H - t - b) };
+  const win = fillLayout(F, f, W, H);
   const drawPhoto = (gg, rc) => { const [sx, sy, sw, sh] = cover(pw, ph, rc.w, rc.h, size.px, size.py); gg.drawImage(photo, sx, sy, sw, sh, rc.x, rc.y, rc.w, rc.h); };
   if (F.id === 'none') drawPhoto(g, win);
   else paintFrame(g, W, H, win, F, f, drawPhoto, photo, info);
@@ -517,22 +639,17 @@ export function composeBase(photo, e, rec, dims, { out = null, seed = 1 } = {}) 
 // the frame or the Instagram size changes.
 export function photoRect(e, pw, ph) {
   const F = frameById(e.frame.id), f = e.frame, size = e.size;
-  const natural = () => {
-    if (F.id === 'none') return { W: pw, H: ph, r: { x: 0, y: 0, w: pw, h: ph } };
-    const [t, r, b, l] = padsOf(F, f, Math.min(pw, ph));
-    return { W: pw + l + r, H: ph + t + b, r: { x: l, y: t, w: pw, h: ph } };
-  };
   const ig = sizeDims(size);
-  if (!ig) { const n = natural(); return { x: n.r.x / n.W, y: n.r.y / n.H, w: n.r.w / n.W, h: n.r.h / n.H }; }
+  if (!ig) { if (F.id === 'none') return { x: 0, y: 0, w: 1, h: 1 }; const n = naturalLayout(F, f, pw, ph); return { x: n.win.x / n.W, y: n.win.y / n.H, w: n.win.w / n.W, h: n.win.h / n.H }; }
   const [W, H] = ig;
   if (size.fit === 'fit') {
-    const n = natural(), m = F.id === 'none' ? 0 : 0.06 * Math.min(W, H), k = Math.min((W - 2 * m) / n.W, (H - 2 * m) / n.H);
+    if (F.id === 'none') { const k = Math.min(W / pw, H / ph); return { x: (W - pw * k) / 2 / W, y: (H - ph * k) / 2 / H, w: (pw * k) / W, h: (ph * k) / H }; }
+    const n = naturalLayout(F, f, pw, ph), m = 0.06 * Math.min(W, H), k = Math.min((W - 2 * m) / n.W, (H - 2 * m) / n.H);
     const ox = (W - n.W * k) / 2, oy = (H - n.H * k) / 2;
-    return { x: (ox + n.r.x * k) / W, y: (oy + n.r.y * k) / H, w: (n.r.w * k) / W, h: (n.r.h * k) / H };
+    return { x: (ox + n.win.x * k) / W, y: (oy + n.win.y * k) / H, w: (n.win.w * k) / W, h: (n.win.h * k) / H };
   }
-  const [t, r, b, l] = F.id === 'none' ? [0, 0, 0, 0] : padsOf(F, f, Math.min(W, H) * 0.92);
-  const ww = W - l - r, wh = H - t - b, k = Math.max(ww / pw, wh / ph), dw = pw * k, dh = ph * k;
-  return { x: (l - (dw - ww) * size.px) / W, y: (t - (dh - wh) * size.py) / H, w: dw / W, h: dh / H };
+  const win = fillLayout(F, f, W, H), k = Math.max(win.w / pw, win.h / ph), dw = pw * k, dh = ph * k;
+  return { x: (win.x - (dw - win.w) * size.px) / W, y: (win.y - (dh - win.h) * size.py) / H, w: dw / W, h: dh / H };
 }
 export function remapLayers(layers, a, b) {
   for (const L of layers) {
@@ -550,17 +667,6 @@ export function splitSlides(c, n) {
     s.getContext('2d').drawImage(c, i * w, 0, w, c.height, 0, 0, s.width, s.height);
     return s;
   });
-}
-
-// Fit a finished picture into an Instagram shape without cropping.
-export function fitInto(src, W, H, size) {
-  const c = makeCanvas(W, H), g = c.getContext('2d');
-  g.imageSmoothingQuality = 'high';
-  if (size?.bg === 'color') { g.fillStyle = size.color; g.fillRect(0, 0, W, H); }
-  else { const b = blurred(src, W, H, 28), [sx, sy, sw, sh] = cover(b.width, b.height, W, H); g.drawImage(b, sx, sy, sw, sh, 0, 0, W, H); freeCanvas(b); g.fillStyle = 'rgba(0,0,0,.08)'; g.fillRect(0, 0, W, H); }
-  const s = Math.min(W / src.width, H / src.height);
-  g.drawImage(src, (W - src.width * s) / 2, (H - src.height * s) / 2, src.width * s, src.height * s);
-  return c;
 }
 
 // Instagram's interface over a Story / Reel (1080×1920): keep text out of these.
@@ -616,10 +722,6 @@ export async function preloadLayers(e, W) {
     if (l.type === 'sticker') { stickerRaster(l.key, l.s * W); const p = pending.get(`${l.key}|${bucket(l.s * W)}`); if (p) jobs.push(p); }
     if (l.type === 'image') { assetImage(l.asset); const p = pending.get('a:' + l.asset); if (p) jobs.push(p); }
   }
-  const F = e.frame.id;
-  if (F === 'magazine') jobs.push(loadFont('abrilfatface'));
-  if (F === 'polaroid') jobs.push(loadFont('caveat'));
-  if (F === 'date') jobs.push(loadFont('spacemono'));
   await Promise.all(jobs);
 }
 

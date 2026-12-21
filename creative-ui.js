@@ -3,7 +3,7 @@
 // two-finger rotate, tap to edit) and "Revert to original". Mixed into Editor.
 import { $, clamp, icon, toast, uid, makeCanvas, freeCanvas, openSheet, confirmSheet, canvasToBlob, esc, store, decodeBitmap, dimsOf } from './util.js';
 import { normalizeEdits, isNeutral, outputSize, DEFAULT_EDITS } from './gl.js';
-import { FRAMES, FRAME_CATS, frameById, FX, DUO_PAIRS, MOTION_DIRS, SIZES, sizeDims, SAFE, composeBase, photoRect, remapLayers, drawLayers, layerBox, hitLayer, setAssetListener, assetImage, rememberAsset, contrastInk, stickerAspect } from './creative.js';
+import { FRAMES, FRAME_CATS, frameById, FX, DUO_PAIRS, MOTION_DIRS, SIZES, sizeDims, SAFE, composeBase, photoRect, remapLayers, applyFx, photoTones, frameStroke, frameHairline, lumOf, drawLayers, layerBox, hitLayer, setAssetListener, assetImage, rememberAsset, contrastInk, stickerAspect } from './creative.js';
 import { STICKER_CATS, STICKERS } from './stickers.js';
 import { FONTS, fontCss, loadFont } from './fonts.js';
 import { kvGet, kvSet, pack } from './db.js';
@@ -11,6 +11,9 @@ import { cutoutAt } from './vision.js';
 import { seedFor } from './render.js';
 
 const SWATCHES = ['#ffffff', '#111111', '#ff3b30', '#ff9f0a', '#ffd60a', '#34c759', '#5ac8fa', '#0a84ff', '#5e5ce6', '#ff2d55', '#f3f0e8', '#b98d5c'];
+// Border colours: soft neutrals (no pure white / black) — the photo's own tones come first.
+const FRAME_SWATCHES = ['#f4f1ea', '#faf8f3', '#e9e4d8', '#d6cfc1', '#b3ab9c', '#7b756b', '#3b3936', '#1c1c1e'];
+const DATE_INKS = ['#ff8a2a', '#ff5c33', '#ffc04a', '#f4f1ea'];
 const BRUSHES = [['pen', 'Pen'], ['marker', 'Marker'], ['neon', 'Neon'], ['erase', 'Eraser']];
 const TYPE_TAB = { text: 'text', sticker: 'stickers', image: 'stickers', draw: 'stickers' };
 const KIND = { text: 'text', sticker: 'sticker', image: 'sticker', draw: 'drawing' };
@@ -237,18 +240,18 @@ export const creativeMethods = {
     lab.setAttribute('role', 'button'); lab.onclick = () => { set(dflt); input.value = dflt; out.textContent = dflt; this.commit(`${histLabel} reset`); this.drawLayers(); };
     return row;
   },
-  // Colour swatches + full picker + eyedropper (tap the photo).
-  _colorRow(get, set, label, after) {
+  // Colour swatches + full picker + eyedropper (tap the photo). opts.tones: colours
+  // suggested from the photo (shown first); opts.palette replaces the default swatches.
+  _colorRow(get, set, label, after, { palette = SWATCHES, tones = null } = {}) {
     const row = el('div', 'swatches');
-    const cur = (get() || '').toLowerCase();
+    const cur = (get() || '').toLowerCase(), known = [...palette, ...(tones || [])];
     const choose = c => { set(c); this.commit(`${label} colour`); after(); };
-    for (const c of SWATCHES) {
-      const b = btn('swatch' + (cur === c ? ' on' : ''), '', () => choose(c), c);
-      b.style.setProperty('--c', c); row.append(b);
-    }
-    const pick = el('label', 'swatch custom' + (cur && !SWATCHES.includes(cur) ? ' on' : ''), '<input type="color" aria-label="Pick any colour">');
+    const sw = (c, cls) => { const b = btn(cls + (cur === c ? ' on' : ''), '', () => choose(c), c); b.style.setProperty('--c', c); row.append(b); };
+    if (tones?.length) { tones.forEach(c => sw(c, 'swatch tone')); row.append(el('i', 'sw-div')); }
+    palette.forEach(c => sw(c, 'swatch'));
+    const pick = el('label', 'swatch custom' + (cur && !known.includes(cur) ? ' on' : ''), '<input type="color" aria-label="Pick any colour">');
     const input = $('input', pick); input.value = /^#[0-9a-f]{6}$/i.test(cur) ? cur : '#ff7eb3';
-    if (cur && !SWATCHES.includes(cur)) pick.style.setProperty('--c', cur);
+    if (cur && !known.includes(cur)) pick.style.setProperty('--c', cur);
     input.onchange = () => choose(input.value.toLowerCase());
     row.append(pick);
     row.append(btn('swatch eyedrop', icon('eyedrop'), () => { this.pickFn = c => choose(c); this._placeLayers(); toast('Tap the photo to pick its colour', 2500); }, 'Pick a colour from the photo'));
@@ -271,51 +274,86 @@ export const creativeMethods = {
 
   // ---------------------------------------------------------- frames
   _framesUI() {
-    const F = frameById(this.e.frame.id);
+    const F = frameById(this.e.frame.id), f = this.e.frame;
     this.tool.append(this._segRow(FRAME_CATS, this.frameCat, id => { this.frameCat = id; this._refreshTool(); }));
     const row = el('div', 'hscroll');
     const thumbs = this._frameThumbs();
-    for (const f of FRAMES.filter(x => x.cat === this.frameCat || x.id === 'none')) {
-      const b = el('button', 'preset' + (F.id === f.id ? ' on' : ''));
-      if (f.id === 'none') b.innerHTML = '<span class="none">∅</span>';
-      else b.append(thumbs.get(f.id) ? cloneC(thumbs.get(f.id)) : makeCanvas(2, 2));
-      b.insertAdjacentHTML('beforeend', `<span>${esc(f.name)}</span>`);
+    for (const fr of FRAMES.filter(x => x.cat === this.frameCat || x.id === 'none')) {
+      const b = el('button', 'preset' + (F.id === fr.id ? ' on' : ''));
+      if (fr.id === 'none') b.innerHTML = '<span class="none">∅</span>';
+      else b.append(thumbs.get(fr.id) ? cloneC(thumbs.get(fr.id)) : makeCanvas(2, 2));
+      b.insertAdjacentHTML('beforeend', `<span>${esc(fr.name)}</span>`);
       b.onclick = () => {
-        if (this.e.frame.id === f.id) return;
-        this._reshape(() => { this.e.frame = { ...DEFAULT_EDITS.frame, size: this.e.frame.size, id: f.id }; });
-        this.commit(f.id === 'none' ? 'Frame off' : `Frame ${f.name}`); this.setTab('frames');
+        if (this.e.frame.id === fr.id) return;
+        this._reshape(() => { this.e.frame = { ...DEFAULT_EDITS.frame, size: this.e.frame.size, id: fr.id }; });
+        this.commit(fr.id === 'none' ? 'Frame off' : `Frame ${fr.name}`); this.setTab('frames');
       };
       row.append(b);
     }
     this.tool.append(row);
     requestAnimationFrame(() => $('.preset.on', row)?.scrollIntoView({ inline: 'center', block: 'nearest' }));
     if (F.id === 'none') { this.tool.append(this._note(`${FRAMES.length - 1} frames. Each one is part of the exported photo and can be changed or removed any time.`)); return; }
-    const text = F.id === 'magazine' || F.id === 'date';
-    const defs = [['size', text ? 'Text size' : 'Border size', text ? 40 : 0, 200]];
-    if (!text) defs.push(['radius', 'Corners', 0, 100], ['shadow', 'Shadow', 0, 100]);
-    this._sliders('frame', defs, k => this.e.frame[k] ?? F[k] ?? (k === 'size' ? 100 : 0), (k, v) => (k === 'size' ? this._reshape(() => { this.e.frame.size = v; }) : (this.e.frame[k] = v)), k => (k === 'size' ? 100 : F[k] ?? 0), 'Frame ');
-    if (F.color) this.tool.append(this._colorRow(() => this.e.frame.color || F.ink || F.bg, c => (this.e.frame.color = c), 'Frame', () => this.setTab('frames')));
+    const text = F.id === 'date', lines = F.line !== false;
+    const defs = [['size', text ? 'Text size' : 'Border', text ? 40 : 0, 200]];
+    if (!text && !F.film) defs.push(['radius', 'Corners', 0, 100], ['shadow', 'Shadow', 0, 100]);
+    if (lines) defs.push(['stroke', 'Outline', 0, 100]);
+    const val = k => (k === 'stroke' ? frameStroke(F, f) : f[k] ?? F[k] ?? (k === 'size' ? 100 : 0));
+    const dflt = k => (k === 'size' ? 100 : F[k] ?? 0);
+    this._sliders('frame', defs, val, (k, v) => (k === 'size' ? this._reshape(() => { f.size = v; }) : (f[k] = v)), dflt, 'Frame ');
+    if (lines) {
+      const on = frameHairline(F, f), opts = el('div', 'opt-row');
+      opts.append(btn('opt' + (on ? ' on' : ''), 'Inner hairline', () => { f.hairline = !on; this.commit(`Hairline ${on ? 'off' : 'on'}`); this.setTab('frames', { redraw: false }); this.draw(); }));
+      this.tool.append(opts);
+    }
+    this.tones ||= this.small ? photoTones(this.small) : [];
+    if (F.color) {
+      this.tool.append(el('p', 'row-label', text ? 'Date colour' : 'Border colour · first ones match your photo'),
+        this._colorRow(() => f.color || F.ink || F.bg, c => (f.color = c), 'Frame', () => this.setTab('frames'), text ? { palette: DATE_INKS } : { palette: FRAME_SWATCHES, tones: this.tones }));
+    }
+    if (lines && frameStroke(F, f) > 0) {
+      const light = lumOf(f.color || F.bg || '#f4f1ea') > 0.5;
+      this.tool.append(el('p', 'row-label', 'Outline colour'),
+        this._colorRow(() => f.strokeColor || (light ? '#3a3835' : '#ebe6da'), c => (f.strokeColor = c), 'Outline', () => this.setTab('frames'), { palette: FRAME_SWATCHES, tones: this.tones }));
+    }
   },
+  // Picker thumbnails: your edited photo through the same pipeline as the export
+  // (look → effects → frame at the chosen Instagram size → stickers & text), just smaller.
   _frameThumbs() {
-    if (this.frameThumbs) return this.frameThumbs;
-    const m = new Map(), s = Math.min(1, 150 / Math.max(this.small.width, this.small.height));
-    const photo = makeCanvas(this.small.width * s, this.small.height * s);
-    photo.getContext('2d').drawImage(this.small, 0, 0, photo.width, photo.height);
-    const dims = outputSize(this.e.geo, this.fullW, this.fullH);
+    const e = this.e, key = JSON.stringify({ ...e, frame: e.frame.size });
+    if (this.frameThumbs && this.frameThumbKey === key) return this.frameThumbs;
+    for (const c of this.frameThumbs?.values() || []) freeCanvas(c);
+    const m = new Map(), T = 192, seed = seedFor(this.rec.id);
+    const [iw, ih] = outputSize(e.geo, this.W, this.H), s = Math.min(1, 320 / Math.max(iw, ih));
+    const w = Math.max(1, Math.round(iw * s)), h = Math.max(1, Math.round(ih * s));
+    let flat = null;
+    try {
+      const r = this.mode2d ? this._draw2d(e, w, h, e.geo.crop) : this.renderer.render(e, w, h, { crop: e.geo.crop, seed });
+      flat = makeCanvas(w, h); flat.getContext('2d').drawImage(r, 0, 0, w, h);
+      if (r !== this.renderer?.canvas) freeCanvas(r);
+    } catch { flat = null; }
+    if (!flat) { flat = makeCanvas(this.small.width, this.small.height); flat.getContext('2d').drawImage(this.small, 0, 0); }
+    const fx = applyFx(flat, e.fx, seed), dims = outputSize(e.geo, this.fullW, this.fullH), ig = sizeDims(e.size);
+    const out = ig ? (q => [Math.round(ig[0] * q), Math.round(ig[1] * q)])(320 / Math.max(...ig)) : null;
+    const [pw, ph] = outputSize(e.geo, this.fullW, this.fullH);
     for (const f of FRAMES) {
       if (f.id === 'none') continue;
-      const e2 = { ...normalizeEdits(null), frame: { ...DEFAULT_EDITS.frame, id: f.id } };
+      const e2 = { ...e, frame: f.id === e.frame.id ? e.frame : { ...DEFAULT_EDITS.frame, size: e.frame.size, id: f.id } };
       try {
-        const c = composeBase(photo, e2, this.rec, dims, { seed: seedFor(this.rec.id) });
-        const t = makeCanvas(128, 128), g = t.getContext('2d'), k = Math.min(128 / c.width, 128 / c.height);
-        g.fillStyle = '#222'; g.fillRect(0, 0, 128, 128);
+        const c = composeBase(fx, e2, this.rec, dims, { out, seed });
+        if (e.layers.length) {
+          const ls = structuredClone(e.layers); remapLayers(ls, photoRect(e, pw, ph), photoRect(e2, pw, ph));
+          drawLayers(c.getContext('2d'), c.width, c.height, ls);
+        }
+        const t = makeCanvas(T, T), g = t.getContext('2d'), k = Math.min(T / c.width, T / c.height);
         g.imageSmoothingQuality = 'high';
-        g.drawImage(c, (128 - c.width * k) / 2, (128 - c.height * k) / 2, c.width * k, c.height * k);
-        if (c !== photo) freeCanvas(c);
+        g.drawImage(c, Math.round((T - c.width * k) / 2), Math.round((T - c.height * k) / 2), Math.round(c.width * k), Math.round(c.height * k));
+        if (c !== fx) freeCanvas(c);
         m.set(f.id, t);
       } catch { /* leave blank */ }
     }
-    freeCanvas(photo);
+    if (fx !== flat) freeCanvas(fx);
+    freeCanvas(flat);
+    this.frameThumbKey = key;
     return (this.frameThumbs = m);
   },
 

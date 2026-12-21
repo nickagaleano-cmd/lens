@@ -30,12 +30,14 @@ export const DEFAULT_EDITS = Object.freeze({
   geo: { rot: 0, flip: false, straighten: 0, crop: { x: 0, y: 0, w: 1, h: 1 } },
   border: 'none', // legacy (before frames); migrated to frame.id
   // creative tools (creative.js): frame, effects, Instagram size, sticker/text/drawing layers
-  frame: { id: 'none', size: 100, color: null, radius: null, shadow: null },
+  frame: { id: 'none', size: 100, color: null, radius: null, shadow: null, stroke: null, strokeColor: null, hairline: null },
   fx: { leak: 0, dust: 0, burn: 0, glow: 0, duo: 0, glitch: 0, halftone: 0, motion: 0, duoPair: 0, motionDir: 0 },
   size: { id: 'orig', fit: 'fill', bg: 'blur', color: '#ffffff', n: 3, ar: '4:5', px: 0.5, py: 0.5 },
   layers: [],
 });
 const LEGACY_BORDER = { white: 'white', black: 'black', polaroid: 'polaroid', film: 'film35', specs: 'specs' };
+// Frames retired when the frame set was redesigned → closest current frame (and border size).
+const RETIRED_FRAMES = { thick: ['white', 200], instant: ['polaroid'], negative: ['film35'], contact: ['film35'], magazine: ['date'], gradient: ['white'], kraft: ['paper'], neon: ['black'] };
 export const freshEdits = () => structuredClone(DEFAULT_EDITS);
 // Upgrades older edit objects (v1 had no curves/HSL/masks) without losing anything.
 export function normalizeEdits(e) {
@@ -48,6 +50,8 @@ export function normalizeEdits(e) {
     else d[k] = structuredClone(e[k]);
   }
   if (d.border !== 'none') { if (d.frame.id === 'none' && LEGACY_BORDER[d.border]) d.frame.id = LEGACY_BORDER[d.border]; d.border = 'none'; }
+  const old = RETIRED_FRAMES[d.frame.id];
+  if (old) d.frame = { ...d.frame, id: old[0], size: old[1] ?? d.frame.size, color: old[0] === 'white' || old[0] === 'black' ? null : d.frame.color };
   return d;
 }
 // Keys that make up a "look" (copy/paste, custom presets). Geometry, masks and

@@ -87,7 +87,7 @@ export class Editor {
     await this._gpu();
     this.custom = await loadCustomPresets().catch(() => []);
     this.ratio = 'free'; this.maskIdx = this.e.masks.length ? 0 : -1;
-    this.thumbs = new Map(); this.frameThumbs = null;
+    this.thumbs = new Map(); this.frameThumbs = null; this.frameThumbKey = null; this.tones = null;
     this.selId = null; this.stkSeg = 'stickers'; this.pickFn = null; this.adjSub = 'light';
     // fonts and stickers used by this photo, so the first preview is complete
     await Promise.race([preloadLayers(this.e, 1080).catch(() => {}), new Promise(r => setTimeout(r, 1500))]);
