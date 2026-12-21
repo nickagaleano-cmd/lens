@@ -3,7 +3,7 @@
 // people/objects from MediaPipe on top; when the AI can't run, the camera
 // calls this directly on the main thread ("basic mode") so the framing box
 // always works.
-import { MODE, personFromPose, personFromBox, pickSubject, bestCrop, imageStats, iou } from './score.js';
+import { MODE, personFromPose, personFromBox, pickSubject, bestCrop, imageStats, iou, classifyScene, SCENE_MODE, sharpness } from './score.js';
 
 // OffscreenCanvas where available (workers, iOS 16.4+), else a DOM canvas.
 const canvas = (w, h) => (typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h }));
@@ -25,12 +25,16 @@ export function buildScene(det, g, W, H, vfp) {
   const toView = (nx, ny) => [(nx * W - vfp.x) / vfp.h, (ny * H - vfp.y) / vfp.h];
   const toGrid = (vx, vy) => [((vx * vfp.h + vfp.x) / W) * g.w, ((vy * vfp.h + vfp.y) / H) * g.h];
   const fromGrid = (gx, gy) => toView(gx / g.w, gy / g.h);
-  const people = det.lms.map(lm => personFromPose(lm, toView)).filter(Boolean);
+  const people = [];
+  for (const lm of det.lms) { // the pose model can report one body twice: keep the first
+    const p = personFromPose(lm, toView);
+    if (p && !people.some(q => { const ix = Math.max(0, Math.min(p.box.x + p.box.w, q.box.x + q.box.w) - Math.max(p.box.x, q.box.x)), iy = Math.max(0, Math.min(p.box.y + p.box.h, q.box.y + q.box.h) - Math.max(p.box.y, q.box.y)); return (ix * iy) / Math.min(p.box.w * p.box.h, q.box.w * q.box.h) > 0.6; })) people.push(p);
+  }
   const objects = [];
   for (const o of det.objs) {
     const [x0, y0] = toView(o.box.x, o.box.y), [x1, y1] = toView(o.box.x + o.box.w, o.box.y + o.box.h);
     const box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-    if (o.label === 'person') { if (!people.some(p => iou(p.box, box) > 0.3)) people.push(personFromBox(box)); }
+    if (o.label === 'person') { if (!people.some(p => iou(p.box, box) > 0.3)) people.push(Object.assign(personFromBox(box), { sure: Math.min(1, (o.score - 0.3) / 0.3) })); } // a weak box alone isn't sure enough to call it a person
     else objects.push({ box, label: o.label, score: o.score });
   }
   const faces = (det.faces || []).map(f => {
@@ -40,14 +44,14 @@ export function buildScene(det, g, W, H, vfp) {
   });
   const st = imageStats(g.rgba, g.w, g.h, toGrid);
   let horizon = null, sal = null;
-  if (st.horizon) horizon = { y: fromGrid(0, st.horizon.gy + 0.5)[1], angle: st.horizon.angle, strength: st.horizon.strength };
+  if (st.horizon) horizon = { y: fromGrid(0, st.horizon.gy + 0.5)[1], angle: st.horizon.angle, strength: st.horizon.strength, line: st.horizon.line };
   const region = z => {
     const [x0, y0] = fromGrid(z.gx - z.gw / 2, z.gy - z.gh / 2), [x1, y1] = fromGrid(z.gx + z.gw / 2, z.gy + z.gh / 2);
     return { box: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, anchor: { x: (x0 + x1) / 2, y: (y0 + y1) / 2 }, conc: z.conc };
   };
   if (st.sal) sal = region(st.sal);
   const spread = st.spread ? region(st.spread) : null;
-  return { A, people, objects, faces, horizon, sal, spread, grad: { mean: st.mean, boxMean: st.boxMean }, lum: { mean: st.lumMean, clip: st.clipMean }, stats: st, toGrid };
+  return { A, people, objects, faces, horizon, sal, spread, grad: { mean: st.mean, boxMean: st.boxMean }, lum: { mean: st.lumMean, clip: st.clipMean }, stats: st, toGrid, fromGridX: gx => fromGrid(gx + 0.5, 0)[0] };
 }
 
 let prevTiny = null;
@@ -134,12 +138,22 @@ export function analyzeFrame({ bmp, vf, mode, prev, want }, detect = null) {
     }
     const scene = buildScene(det, g, W, Hh, vfp);
     out.people = scene.people.length; out.faces = scene.faces.length;
-    out.horizon = scene.horizon && { y: scene.horizon.y, angle: scene.horizon.angle, strength: scene.horizon.strength };
+    out.horizon = scene.horizon && { y: scene.horizon.y, angle: scene.horizon.angle, strength: scene.horizon.strength, line: scene.horizon.line };
     const main = scene.people.slice().sort((a, b) => b.box.w * b.box.h - a.box.w * a.box.h)[0];
     out.pts = main?.pts || null;
+    // AUTO: classify the scene every frame; the camera smooths it over time and
+    // sends back the mode it settled on (so the framing doesn't flicker).
+    let frameMode = mode;
+    if (want.classify) {
+      const cls = classifyScene(scene);
+      out.scene = cls;
+      out.vTilt = scene.stats.vTilt; out.sym = scene.stats.sym; out.vert = scene.stats.vert; out.horz = scene.stats.horz; out.sky = scene.stats.skyLift;
+      if (mode === 'auto' && cls.type !== 'none') frameMode = SCENE_MODE[cls.type];
+      if (frameMode === 'portrait' && main?.feetY) frameMode = 'fullbody';
+    }
     if (want.framing && M.framing !== false) {
       // Basic mode has no people to frame: fall back to the horizon or the most eye-catching area.
-      const s = pickSubject(mode, scene) || (detect ? null : pickSubject('auto', scene));
+      const s = pickSubject(frameMode, scene) || (detect ? null : pickSubject('auto', scene));
       if (s) {
         const { best, view, all } = bestCrop(s, scene, { live: true, prev });
         // "Good enough" counts: if the current framing scores within a small
@@ -152,6 +166,14 @@ export function analyzeFrame({ bmp, vf, mode, prev, want }, detect = null) {
         for (const r of all) { if (alts.length === 3) break; if (!alts.some(a => iou(a.c, r.c) > 0.6)) alts.push({ c: r.c, score: r.score }); }
         out.alts = alts;
         out.box = s.box || null;
+        // AUTO's focus check: detail (Laplacian variance) over the subject on the analysis grid
+        if (want.classify) {
+          let r = { x: g.w * 0.25, y: g.h * 0.25, w: g.w * 0.5, h: g.h * 0.5 };
+          if (s.box) { const [x0, y0] = scene.toGrid(s.box.x, s.box.y), [x1, y1] = scene.toGrid(s.box.x + s.box.w, s.box.y + s.box.h); r = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }; }
+          out.sharp = Math.round(sharpness(scene.stats.L, g.w, g.h, r));
+          out.members = (s.members || []).map(m => m.box);
+          out.eyes = (s.members || []).map(m => m.eye && { x: m.eye.x, y: m.eye.y, head: m.headSize || 0 });
+        }
       }
     }
   }

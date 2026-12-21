@@ -149,7 +149,7 @@ const H = {
   },
 
   // Burst frames → sharpness, eyes-open and framing scores per frame.
-  async bestshot({ bmps }) {
+  async bestshot({ bmps, rois = null }) {
     await ensureCore();
     face ||= await create(FaceLandmarker, 'face_landmarker.task', { runningMode: 'IMAGE', numFaces: 6, outputFaceBlendshapes: true }).catch(() => null);
     for (const t of [pose, objects, faceDet]) if (t) await runMode(t, 'IMAGE');
@@ -168,7 +168,8 @@ const H = {
       }
       const sharp = sharpness(scene.stats.L, g.w, g.h, r);
       let eyes = null, smile = null, faces = 0;
-      if (face) {
+      if (rois?.length) { const r = await eyesIn(bmp, rois); faces = r.faces; eyes = r.open; }
+      else if (face) {
         try {
           const fr = face.detect(bmp);
           faces = fr.faceBlendshapes?.length || 0;
@@ -187,6 +188,17 @@ const H = {
     return out;
   },
 
+  // AUTO's last check before shooting people: are everyone's eyes open?
+  // rois: head areas (0–1 of the image) — small faces are cropped and enlarged
+  // first, since the face model only finds faces that fill a good part of its input.
+  // → { faces, open, rois } (open = the most-closed eye across all faces, 0–1).
+  async eyes({ bmp, rois = null }) {
+    await ensureCore();
+    const r = await eyesIn(bmp, rois);
+    bmp.close();
+    return r;
+  },
+
   // Person segmentation → Uint8 mask (255 = person).
   async segment({ bmp }) {
     files ||= await FilesetResolver.forVisionTasks(BASE.slice(0, -1), true);
@@ -203,6 +215,31 @@ const H = {
     return { w, h, data, coverage: person / f.length };
   },
 };
+
+let roiCanvas = null;
+async function eyesIn(bmp, rois) {
+  face ||= await create(FaceLandmarker, 'face_landmarker.task', { runningMode: 'IMAGE', numFaces: 6, outputFaceBlendshapes: true }).catch(() => null);
+  if (!face) return { faces: 0, open: null };
+  const openOf = fr => (fr.faceBlendshapes || []).map(b => { const c = Object.fromEntries(b.categories.map(k => [k.categoryName, k.score])); return 1 - Math.max(c.eyeBlinkLeft ?? 0, c.eyeBlinkRight ?? 0); });
+  const vals = [];
+  let found = 0;
+  try {
+    if (rois?.length) {
+      roiCanvas ||= new OffscreenCanvas(256, 256);
+      const g = roiCanvas.getContext('2d');
+      for (const q of rois) {
+        const x = Math.max(0, q.x) * bmp.width, y = Math.max(0, q.y) * bmp.height, w = Math.min(1 - Math.max(0, q.x), q.w) * bmp.width, h = Math.min(1 - Math.max(0, q.y), q.h) * bmp.height;
+        if (w < 8 || h < 8) continue;
+        g.clearRect(0, 0, 256, 256); g.drawImage(bmp, x, y, w, h, 0, 0, 256, 256);
+        const o = openOf(face.detect(roiCanvas));
+        if (o.length) { found++; vals.push(Math.min(...o)); }
+      }
+    }
+    // no ROIs, or a face the crops missed (too big for its crop): check the whole frame too
+    if (!rois?.length || found < rois.length) { const o = openOf(face.detect(bmp)); found = Math.max(found, o.length); vals.push(...o); }
+  } catch { /* no faces */ }
+  return { faces: found, open: vals.length ? Math.min(...vals) : null, rois: rois?.length || 0 };
+}
 
 // "Cut out" a sticker: whatever is under the point (x, y in 0–1) → Uint8 alpha mask.
 H.cutout = async ({ bmp, x, y }) => {

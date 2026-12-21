@@ -52,6 +52,7 @@ export class Camera {
     this.lens = lens;
     this.track = stream.getVideoTracks()[0];
     this.caps = this.track?.getCapabilities?.() || {};
+    if (this.demo?.hwZoom) this.caps = { ...this.caps, zoom: { min: 1, max: 4 } }; // test aid: simulated optical zoom
     this.hw = 1; this.wbLocked = false;
     this.video.srcObject = stream;
     await this.video.play().catch(() => {});
@@ -102,6 +103,16 @@ export class Camera {
     return z;
   }
 
+  // AUTO: hardware zoom `hw` (if the camera has it) times digital crop `dig`.
+  setView(hw, dig) {
+    if (this.hasHwZoom) {
+      hw = clamp(hw, this.caps.zoom.min, this.caps.zoom.max);
+      if (Math.abs(hw - this.hw) > 0.004) this._applyHwZoom(hw);
+    } else hw = 1;
+    this.digital = clamp(dig, 1, 8);
+    this.zoom = (this.lens === 'ultra' ? 0.5 : 1) * hw * this.digital;
+  }
+
   // Digital zoom only (no hardware change) — smooth and exact, used for snapping.
   setDigital(d) {
     this.digital = clamp(d, 1, 8);
@@ -112,7 +123,8 @@ export class Camera {
     this.hw = hw;
     if (this._zoomBusy) { this._zoomNext = hw; return; }
     this._zoomBusy = true;
-    try { await this.track?.applyConstraints({ advanced: [{ zoom: hw }] }); } catch { /* not supported after all */ }
+    if (this.demo?.hwZoom) { await new Promise(r => setTimeout(r, 40)); this.demo.hz = hw; } // simulated lens: some latency, like a real camera
+    else try { await this.track?.applyConstraints({ advanced: [{ zoom: hw }] }); } catch { /* not supported after all */ }
     this._zoomBusy = false;
     if (this._zoomNext != null) { const n = this._zoomNext; this._zoomNext = null; this._applyHwZoom(n); }
   }
@@ -168,21 +180,42 @@ export class Camera {
 // Fake camera for desktop testing: ?demo=path/to/photo.jpg animates a still
 // with a slow drift so the framing engine has something to track.
 // Test aids: &still=1 (no drift), &dx/&dy (shift, fraction of frame), &ds (scale),
-// &shake=N (N× faster, larger hand-shake, for "fast movement").
+// &shake=N (N× faster, larger hand-shake, for "fast movement"), &dim=0.2 (low
+// light: darker + sensor noise), &hwzoom=1 (pretend the camera has optical zoom),
+// &tilt=deg (rotate the picture, like a crooked phone), &hd=1 (2160×2880 stream).
 export class DemoSource {
-  constructor(url, { still = false, dx = 0, dy = 0, ds = 1, shake = 0 } = {}) { Object.assign(this, { url, raf: 0, amp: still ? 0 : shake ? 2.5 : 1, speed: shake || 1, dx, dy, ds }); }
+  constructor(url, { still = false, dx = 0, dy = 0, ds = 1, shake = 0, dim = 1, hwZoom = false, tilt = 0, hd = false } = {}) { Object.assign(this, { url, raf: 0, amp: still ? 0 : shake ? 2.5 : 1, speed: shake || 1, dx, dy, ds, dim, hwZoom, hz: 1, tilt, hd }); }
   async stream() {
     const img = new Image();
     img.src = this.url;
     await img.decode();
-    const c = makeCanvas(1080, 1440), g = c.getContext('2d');
+    const c = this.hd ? makeCanvas(2160, 2880) : makeCanvas(1080, 1440), g = c.getContext('2d'), u = c.width / 1080;
     const t0 = performance.now();
+    let noise = null;
+    if (this.dim < 1) { // fixed grain pattern, shifted every frame
+      noise = makeCanvas(256, 256);
+      const ng = noise.getContext('2d'), id = ng.createImageData(256, 256);
+      for (let i = 0; i < id.data.length; i += 4) { const v = Math.random() * 255; id.data[i] = id.data[i + 1] = id.data[i + 2] = v; id.data[i + 3] = 255; }
+      ng.putImageData(id, 0, 0);
+    }
     const draw = () => {
       const t = ((performance.now() - t0) / 1000) * this.speed;
-      const s = Math.max(c.width / img.width, c.height / img.height) * (1.12 + 0.05 * this.amp * Math.sin(t * 0.3)) * this.ds;
+      const s = Math.max(c.width / img.width, c.height / img.height) * (1.12 + 0.05 * this.amp * Math.sin(t * 0.3)) * this.ds * this.hz;
       const w = img.width * s, h = img.height * s;
       g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
-      g.drawImage(img, (c.width - w) / 2 + this.dx * c.width + this.amp * Math.sin(t * 0.4) * 70, (c.height - h) / 2 + this.dy * c.height + this.amp * Math.cos(t * 0.33) * 30, w, h);
+      g.save();
+      if (this.tilt) { // like a crooked phone: the scene turns and still fills the frame (no empty corners)
+        const a = (Math.abs(this.tilt) * Math.PI) / 180, k = Math.cos(a) + Math.sin(a) * Math.max(c.width / c.height, c.height / c.width);
+        g.translate(c.width / 2, c.height / 2); g.rotate((this.tilt * Math.PI) / 180); g.scale(k, k); g.translate(-c.width / 2, -c.height / 2);
+      }
+      g.drawImage(img, (c.width - w) / 2 + (this.dx * c.width + this.amp * Math.sin(t * 0.4) * 70 * u) * this.hz, (c.height - h) / 2 + (this.dy * c.height + this.amp * Math.cos(t * 0.33) * 30 * u) * this.hz, w, h);
+      g.restore();
+      if (this.dim < 1) {
+        g.fillStyle = `rgba(0,0,0,${1 - this.dim})`; g.fillRect(0, 0, c.width, c.height);
+        g.globalAlpha = 0.07; g.globalCompositeOperation = 'lighter';
+        g.fillStyle = g.createPattern(noise, 'repeat'); g.save(); g.translate((Math.random() * 256) | 0, (Math.random() * 256) | 0); g.fillRect(-256, -256, c.width + 256, c.height + 256); g.restore();
+        g.globalAlpha = 1; g.globalCompositeOperation = 'source-over';
+      }
       this.raf = requestAnimationFrame(draw);
     };
     draw();

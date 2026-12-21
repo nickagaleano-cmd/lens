@@ -53,8 +53,11 @@
     <button id="ev-badge" class="pill small" hidden aria-label="Reset exposure"></button>
     <div id="zoom-pills" role="group" aria-label="Zoom"></div>
     <div id="frame-tools">
+      <button id="autoshoot-btn" class="round-btn hide" aria-label="Auto-shoot" aria-pressed="true"></button>
       <button id="snap-btn" class="round-btn hide" aria-label="Snap to frame"></button>
     </div>
+    <button id="auto-undo" class="pill" hidden>Not this one</button>
+    <pre id="auto-debug" hidden></pre>
     <div id="night-ui" hidden><b>Hold still…</b><span class="track"><i></i></span></div>
     <div id="flash"></div>
     <div id="screen-flash"></div>
@@ -87,7 +90,6 @@
       <button class="chip" id="c-pose" aria-label="Pose guides"></button>
       <button class="chip" id="c-more" aria-label="More settings"></button>
     </div>
-    <div id="scene-row" role="group" aria-label="Smart scene" hidden></div>
     <div id="modes" role="tablist" aria-label="Camera mode"></div>
     <div id="shutter-row">
       <button id="thumb" aria-label="Open library"></button>

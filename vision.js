@@ -105,10 +105,17 @@ export async function findFrames(src, aspects) {
   return call('find', { bmp, aspects }, [bmp]);
 }
 
-export async function scoreBurst(srcs) {
+export async function scoreBurst(srcs, rois = null) {
   if (!(await initVision())) return null;
-  const bmps = await Promise.all(srcs.map(s => toBitmap(s, 512)));
-  return call('bestshot', { bmps }, bmps);
+  const bmps = await Promise.all(srcs.map(s => toBitmap(s, rois?.length ? 1024 : 512)));
+  return call('bestshot', { bmps, rois }, bmps);
+}
+
+// Eyes open? For AUTO's people shots. → { faces, open } or null when the AI is off.
+export async function checkEyes(src, rois = null) {
+  if (visionStatus() !== 'ready') return null;
+  const bmp = await toBitmap(src, rois?.length ? 1280 : 640);
+  return call('eyes', { bmp, rois }, [bmp], 4000);
 }
 
 export async function segmentPerson(src) {

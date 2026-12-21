@@ -13,10 +13,12 @@ export const MODES = [
   { id: 'food', label: 'Food', fill: 0.4, lead: 0, clutter: 1.4, centerOK: true },
   { id: 'landscape', label: 'Landscape', horizonMode: true, clutter: 1.0 },
   // internal: picked by Auto, not shown in the mode strip
+  { id: 'architecture', label: 'Architecture', hidden: true, fill: 0.62, clutter: 0.5, centerOK: true },
   { id: 'pet', label: 'Pet', hidden: true, fill: 0.35, eyeY: 0.4, headroom: [0.05, 0.2], lead: 0.8, clutter: 1.0, centerOK: true },
 ];
 export const ANIMALS = new Set(['cat', 'dog', 'bird', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'teddy bear']);
 export const MODE = Object.fromEntries(MODES.map(m => [m.id, m]));
+export const FOOD = new Set(['banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot', 'hot dog', 'pizza', 'donut', 'cake', 'bowl', 'cup', 'wine glass', 'bottle', 'fork', 'knife', 'spoon']);
 
 const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 const area = r => Math.max(0, r.w) * Math.max(0, r.h);
@@ -60,6 +62,8 @@ export function personFromPose(lm, map) {
     facing: d > 0.35 ? 1 : d < -0.35 ? -1 : 0,
     joints: ['lel', 'rel', 'lw', 'rw', 'lh', 'rh', 'lk', 'rk', 'la', 'ra'].map(k => p[k]).filter(q => q.v > 0.5),
     pts: p,
+    // how sure the body is real: head + shoulders seen clearly (rocks and trees can fool the pose model)
+    sure: (['nose', 'le', 're', 'ls', 'rs'].reduce((t, k) => t + Math.min(1, p[k]?.v ?? 0), 0) / 5) * Math.min(1, vis.length / 7),
   };
 }
 export function personFromBox(box) {
@@ -95,6 +99,13 @@ export function pickSubject(mode, scene) {
   }
   const M = MODE[mode];
   if (M.horizonMode) return { mode, kind: 'landscape' };
+  if (mode === 'architecture') {
+    // the building: the detailed area; centred on its mirror axis when symmetric
+    const z = scene.spread || sal, st = scene.stats || {}, box = z ? z.box : { x: 0, y: 0, w: scene.A, h: 1 };
+    const symmetric = (st.sym ?? 0) > 0.68 && st.symX != null;
+    const ax = symmetric ? scene.fromGridX(st.symX) : (z ? z.anchor.x : scene.A / 2);
+    return { mode, kind: 'architecture', box, anchor: { x: ax, y: z ? z.anchor.y : 0.5 }, headTop: null, facing: 0, joints: null, symmetric };
+  }
   const biggest = arr => arr.slice().sort((a, b) => area(b.box) - area(a.box))[0];
   if (mode === 'group') {
     if (!people.length) return null;
@@ -160,6 +171,12 @@ export function scoreCrop(c, s, scene, { live = true, prev = null } = {}) {
     if (scene.horizon) {
       const hy = ry(scene.horizon.y), d = Math.min(Math.abs(hy - 1 / 3), Math.abs(hy - 2 / 3));
       parts.horizon = 1.5 * Math.max(0, 1 - d / 0.1) - (Math.abs(hy - 0.5) < 0.06 ? 0.8 : 0);
+      // foreground interest: detailed ground → horizon high (more ground); plain ground → horizon low
+      if (scene.grad?.mean > 0) {
+        const H0 = scene.horizon.y, below = scene.grad.boxMean({ x: c.x, y: H0, w: c.w, h: c.y + c.h - H0 }), above = scene.grad.boxMean({ x: c.x, y: c.y, w: c.w, h: H0 - c.y });
+        const want = below >= above ? 1 / 3 : 2 / 3;
+        parts.fg = 0.6 * Math.max(0, 1 - Math.abs(hy - want) / 0.1);
+      }
     }
   } else {
     const ax = rx(s.anchor.x), ay = ry(s.anchor.y);
@@ -169,8 +186,19 @@ export function scoreCrop(c, s, scene, { live = true, prev = null } = {}) {
     parts.thirds = (M.thirds || 1) * Math.max(0, 1 - dT / 0.12, (centerOK ? 0.85 : 0.45) * (1 - dC / 0.12));
     const eyeY = M.eyeY ?? (s.mode === 'fullbody' ? null : 0.5);
     if (eyeY != null) {
-      const dY = s.kind === 'object' || s.kind === 'salient' || s.kind === 'pet' ? Math.min(Math.abs(ay - 1 / 3), Math.abs(ay - 0.5), Math.abs(ay - 2 / 3)) : Math.abs(ay - eyeY);
+      const dY = s.kind === 'object' || s.kind === 'salient' || s.kind === 'pet' || s.kind === 'architecture' ? Math.min(Math.abs(ay - 1 / 3), Math.abs(ay - 0.5), Math.abs(ay - 2 / 3)) : Math.abs(ay - eyeY);
       parts.thirdsY = 0.8 * Math.max(0, 1 - dY / 0.15);
+    }
+    // Architecture: symmetric buildings dead centre; others on a third. Keep the whole facade.
+    if (s.kind === 'architecture' && s.symmetric) parts.thirds = 1.8 * Math.max(0, 1 - Math.abs(ax - 0.5) / 0.05);
+    // Half-body people: end the frame at the waist or mid-thigh, never at the knees.
+    if (s.kind === 'person' && s.pts && s.mode !== 'fullbody') {
+      const P = s.pts, hip = (P.lh.y + P.rh.y) / 2, knee = (P.lk.y + P.rk.y) / 2, bottom = c.y + c.h;
+      if (P.lh.v > 0.5 && P.rh.v > 0.5) {
+        const lines = [hip + 0.02 * c.h, P.lk.v > 0.4 ? (hip + knee) / 2 : hip + s.headSize * 1.4];
+        parts.cutLine = 0.6 * Math.max(0, 1 - Math.min(...lines.map(l => Math.abs(bottom - l))) / (0.05 * c.h));
+        if (P.lk.v > 0.4 && Math.abs(bottom - knee) < 0.06 * c.h) parts.cutLine = -1.2;
+      }
     }
     // Headroom: never cut the head; a small gap reads best.
     if (s.headTop != null) {
@@ -209,6 +237,7 @@ export function scoreCrop(c, s, scene, { live = true, prev = null } = {}) {
     // Completeness / side cuts.
     const b = s.box, inside = overlap(b, c) / (area(b) || 1);
     if (s.kind === 'object' || s.kind === 'salient' || s.kind === 'pet') parts.whole = 1.2 * inside - (inside < 0.92 ? 1.2 : 0);
+    else if (s.kind === 'architecture') parts.whole = 1.2 * inside - (inside < 0.85 ? 0.8 : 0);
     else if (s.kind === 'person') parts.whole = -2.5 * (Math.max(0, c.x - b.x) + Math.max(0, b.x + b.w - (c.x + c.w))) / (b.w || 1);
     // Fill: subject takes a pleasing share of the frame.
     const fill = (area(b) * inside) / area(c);
@@ -288,15 +317,16 @@ export function topCrops(s, scene, aspects, n = 3) {
 export function imageStats(rgba, w, h, toGrid) {
   const L = new Float32Array(w * h);
   for (let i = 0, j = 0; i < L.length; i++, j += 4) L[i] = 0.2126 * rgba[j] + 0.7152 * rgba[j + 1] + 0.0722 * rgba[j + 2];
-  const G = new Float32Array(w * h), row = new Float64Array(h), rowL = new Float64Array(h), rowR = new Float64Array(h);
-  let sum = 0, sx = 0, sy = 0, sxx = 0, syy = 0;
+  const G = new Float32Array(w * h), GY = new Float32Array(w * h), row = new Float64Array(h);
+  let sum = 0, sx = 0, sy = 0, sxx = 0, syy = 0, vE = 0, hE = 0, vT = 0;
   for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
     const i = y * w + x;
     const gx = L[i - w + 1] + 2 * L[i + 1] + L[i + w + 1] - L[i - w - 1] - 2 * L[i - 1] - L[i + w - 1];
     const gy = L[i + w - 1] + 2 * L[i + w] + L[i + w + 1] - L[i - w - 1] - 2 * L[i - w] - L[i - w + 1];
     const m = Math.hypot(gx, gy);
     G[i] = m; sum += m; sx += x * m; sy += y * m; sxx += x * x * m; syy += y * y * m;
-    if (Math.abs(gy) > 2 * Math.abs(gx)) { row[y] += Math.abs(gy); (x < w / 2 ? rowL : rowR)[y] += Math.abs(gy); }
+    if (Math.abs(gy) > 2 * Math.abs(gx)) { row[y] += Math.abs(gy); GY[i] = Math.abs(gy); hE += m; }
+    else if (Math.abs(gx) > 2 * Math.abs(gy)) { vE += m; vT += m * Math.atan(gy / gx); } // near-vertical line; its lean
   }
   // integral images: gradient (detail), luma and clipped pixels (exposure)
   const integral = f => {
@@ -316,15 +346,37 @@ export function imageStats(rgba, w, h, toGrid) {
   const boxMean = boxOf(ii, mean), lumMean = boxOf(iiL, 128), clipMean = boxOf(iiC, 0);
   // horizon: strongest near-horizontal edge row, with left/right halves for tilt
   const smooth = a => a.map((v, i) => (a[i - 1] ?? v) * 0.25 + v * 0.5 + (a[i + 1] ?? v) * 0.25);
-  const R = smooth(Array.from(row)), RL = smooth(Array.from(rowL)), RR = smooth(Array.from(rowR));
+  const R = smooth(Array.from(row));
   const argmax = a => a.reduce((bi, v, i) => (v > a[bi] ? i : bi), 0);
   const hy = argmax(R), rowMean = R.reduce((s, v) => s + v, 0) / h;
   let horizon = null;
   const strength = rowMean > 0 ? R[hy] / rowMean : 0;
   if (strength > 2.5 && hy > h * 0.12 && hy < h * 0.88) {
-    const yl = argmax(RL), yr = argmax(RR);
-    const angle = Math.abs(yl - yr) < h * 0.2 ? (Math.atan2(yr - yl, w / 2) * 180) / Math.PI : 0;
-    horizon = { gy: hy, angle, strength };
+    // tilt: find the line's row in 8 vertical strips near the horizon, then a
+    // robust (median of pair slopes) line fit. Accurate to a fraction of a degree.
+    const S = 8, sw = w / S, band = Math.round(h * 0.12), pts = [];
+    for (let k = 0; k < S; k++) {
+      const x0 = Math.max(1, Math.round(k * sw)), x1 = Math.min(w - 1, Math.round((k + 1) * sw));
+      const prof = [];
+      for (let y = Math.max(1, hy - band); y <= Math.min(h - 2, hy + band); y++) { let t = 0; for (let x = x0; x < x1; x++) t += GY[y * w + x]; prof.push([y, t]); }
+      if (prof.length < 3) continue;
+      let bi = 0; for (let i = 1; i < prof.length; i++) if (prof[i][1] > prof[bi][1]) bi = i;
+      const avg = prof.reduce((a, q) => a + q[1], 0) / prof.length;
+      if (prof[bi][1] < 2.5 * avg) continue; // no clear line in this strip
+      const a = prof[bi - 1]?.[1] ?? prof[bi][1], b = prof[bi][1], c = prof[bi + 1]?.[1] ?? prof[bi][1], den = a - 2 * b + c;
+      pts.push([(x0 + x1) / 2, prof[bi][0] + (den ? Math.max(-0.5, Math.min(0.5, (0.5 * (a - c)) / den)) : 0)]);
+    }
+    // Only a real straight line (most strips on it) gives a tilt; rocks, hills or
+    // furniture edges don't, so they never "level" a photo the wrong way.
+    let angle = 0, line = false;
+    if (pts.length >= 5) {
+      const med = a => a.slice().sort((p, q) => p - q)[a.length >> 1], sl = [];
+      for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) sl.push((pts[j][1] - pts[i][1]) / (pts[j][0] - pts[i][0]));
+      const m = med(sl), b = med(pts.map(([x, y]) => y - m * x));
+      const on = pts.filter(([x, y]) => Math.abs(y - (m * x + b)) < Math.max(1.5, h * 0.012)).length;
+      if (on >= 5 && on >= pts.length * 0.7) { line = true; angle = (Math.atan(m) * 180) / Math.PI; }
+    }
+    horizon = { gy: hy, angle, strength, line };
   }
   // saliency: gradient-weighted centroid and spread
   // `spread` is the same for scenes with detail everywhere (close-ups, texture): too
@@ -337,7 +389,28 @@ export function imageStats(rgba, w, h, toGrid) {
     const s = { gx: cx, gy: cy, gw: Math.min(w, sdx * 2.4), gh: Math.min(h, sdy * 2.4), conc };
     if (conc > 0.45) sal = s; else spread = s;
   }
-  return { L, w, h, mean, boxMean, lumMean, clipMean, horizon, sal, spread };
+  // Mirror symmetry (facades, doorways): edges on the left mirror edges on the
+  // right, around the best vertical axis in the middle 40%. Flat areas don't count.
+  let sym = 0, symX = null;
+  if (sum > 0) {
+    for (let cx = Math.round(w * 0.3); cx <= Math.round(w * 0.7); cx += 2) {
+      const half = Math.min(cx, w - 1 - cx);
+      if (half < w * 0.2) continue;
+      let d = 0, t = 0;
+      for (let y = 1; y < h - 1; y += 2) for (let k = 1; k <= half; k += 2) { const a = G[y * w + cx - k], b = G[y * w + cx + k]; d += Math.abs(a - b); t += a + b; }
+      const v = t > 0 ? 1 - d / t - (0.25 * Math.abs(cx - w / 2)) / w : 0; // repeating windows mirror off-centre too: prefer the middle
+      if (v > sym) { sym = v; symX = cx; }
+    }
+  }
+  let top = 0, bot = 0;
+  for (let y = 0; y < h / 3; y++) for (let x = 0; x < w; x++) top += L[y * w + x];
+  for (let y = Math.floor((2 * h) / 3); y < h; y++) for (let x = 0; x < w; x++) bot += L[y * w + x];
+  const third = w * Math.floor(h / 3) || 1;
+  return {
+    L, w, h, mean, boxMean, lumMean, clipMean, horizon, sal, spread,
+    vert: sum > 0 ? vE / sum : 0, horz: sum > 0 ? hE / sum : 0, vTilt: vE > 0 ? (vT / vE) * (180 / Math.PI) : 0,
+    sym, symX, skyLift: (top - bot) / third / 255,
+  };
 }
 
 // Variance of the Laplacian over a region (sharpness), on the luma grid.
@@ -350,4 +423,55 @@ export function sharpness(L, w, h, r = { x: 0, y: 0, w, h }) {
     s += v; s2 += v * v; n++;
   }
   return n ? s2 / n - (s / n) ** 2 : 0;
+}
+
+// ---------- AUTO: what kind of scene is this? ----------
+// Scores 0–1 per scene type from the detectors (people, animals, objects) and
+// image statistics (horizon, vertical lines, symmetry, sky). Works without the
+// AI models too: then only landscape / architecture / object-by-saliency remain.
+export const SCENE_TYPES = ['person', 'couple', 'group', 'street', 'pet', 'food', 'object', 'landscape', 'architecture'];
+export const SCENE_MODE = { person: 'portrait', couple: 'group', group: 'group', street: 'street', pet: 'pet', food: 'food', object: 'food', landscape: 'landscape', architecture: 'architecture' };
+export function classifyScene(scene) {
+  const A = scene.A, st = scene.stats || {}, view = { x: 0, y: 0, w: A, h: 1 };
+  const inView = b => overlap(b, view) / (area(b) || 1) > 0.35;
+  let people = scene.people.length ? scene.people : (scene.faces || []).map(personFromFace);
+  // the pose model can see a "person" in an animal's face: an animal detected there wins
+  const animals = scene.objects.filter(o => ANIMALS.has(o.label) && o.score > 0.45);
+  const onAnimal = p => animals.some(o => { const c = { x: p.box.x + p.box.w / 2, y: p.box.y + p.box.h / 2 }; return c.x > o.box.x && c.x < o.box.x + o.box.w && c.y > o.box.y && c.y < o.box.y + o.box.h && overlap(p.box, o.box) / (area(p.box) || 1) > 0.5; });
+  people = people.filter(p => inView(p.box) && (p.sure ?? 1) > 0.6 && !onAnimal(p));
+  const maxH = people.length ? Math.max(...people.map(p => Math.min(1, p.box.h))) : 0;
+  const main = people.filter(p => p.box.h > maxH * 0.45 && p.box.h > 0.06);
+  const n = main.length;
+  const objs = scene.objects.filter(o => inView(o.box));
+  const size = o => Math.min(1, Math.sqrt(area(o.box) / A) / 0.45);
+  const best = (arr, k) => arr.reduce((m, o) => Math.max(m, o.score * (k + (1 - k) * size(o))), 0);
+  const urban = clamp(((st.vert ?? 0) - 0.3) / 0.25, 0, 1);
+  const sc = Object.fromEntries(SCENE_TYPES.map(t => [t, 0]));
+  if (n) {
+    // street: people are only a small part of a bigger (often built-up) scene
+    const share = main.reduce((t, p) => t + overlap(p.box, view), 0) / A;
+    const small = clamp(1 - (share - 0.03) / 0.12, 0, 1);
+    const ppl = clamp(0.55 + 0.45 * Math.min(1, maxH / 0.4), 0, 1) * (1 - 0.7 * small);
+    sc[n === 1 ? 'person' : n === 2 ? 'couple' : 'group'] = ppl;
+    sc.street = clamp(0.2 + 0.5 * small + 0.3 * urban, 0, 1) * (maxH > 0.55 ? 0.3 : 1);
+  }
+  sc.pet = best(objs.filter(o => ANIMALS.has(o.label)), 0.55);
+  sc.food = best(objs.filter(o => FOOD.has(o.label)), 0.7);
+  sc.object = 0.9 * best(objs.filter(o => !ANIMALS.has(o.label) && !FOOD.has(o.label)), 0.4);
+  if (!objs.length && !n && scene.sal) sc.object = 0.32 * clamp(scene.sal.conc / 0.6, 0, 1); // rule-based: one eye-catching area
+  const hz = scene.horizon, sky = clamp((st.skyLift ?? 0) / 0.25, 0, 1);
+  // nature has few straight vertical lines; buildings have many
+  const lines = clamp(1 - ((st.vert ?? 0) - 0.2) / 0.3, 0, 1);
+  // open sky over an unbuilt scene is a landscape even without a crisp horizon (hills, mountains)
+  sc.landscape = clamp(Math.max(hz ? 0.3 + 0.12 * (hz.strength - 2.5) + 0.15 * sky : 0, 0.25 + 0.35 * sky), 0, 1) * lines;
+  sc.architecture = clamp(0.8 * urban + 0.4 * Math.max(0, (st.sym ?? 0) - 0.45), 0, 1);
+  // A clear subject outranks the scenery behind it (a merely eye-catching area doesn't).
+  const subj = Math.max(sc.person, sc.couple, sc.group, sc.pet, sc.food, objs.length ? sc.object : 0);
+  sc.landscape *= 1 - Math.min(0.9, 1.2 * subj); sc.architecture *= 1 - Math.min(0.9, 1.1 * subj);
+  if (n) sc.street *= sc.street > Math.max(sc.person, sc.couple, sc.group) ? 1 : 0.8;
+  const order = SCENE_TYPES.slice().sort((a, b) => sc[b] - sc[a]);
+  const top = sc[order[0]], second = sc[order[1]];
+  const conf = top < 0.15 ? 0 : top * clamp(0.6 + (top - second) * 1.6, 0.6, 1);
+  for (const k of SCENE_TYPES) sc[k] = Math.round(sc[k] * 100) / 100;
+  return { type: top < 0.15 ? 'none' : order[0], conf: Math.round(conf * 100) / 100, scores: sc, count: n };
 }
