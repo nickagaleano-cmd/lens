@@ -79,6 +79,20 @@ async function report(msg) {
   for (const c of await self.clients.matchAll({ includeUncontrolled: true })) c.postMessage(msg);
 }
 
+// A phone on mobile data drops the odd request; one hiccup shouldn't sink the whole download.
+async function fetchRetry(url, tries = 4) {
+  for (let i = 1; ; i++) {
+    try {
+      const res = await fetch(new Request(url, { cache: 'reload' }));
+      if (res.ok) return res;
+      if (i >= tries) throw new Error(`${url}: ${res.status}`);
+    } catch (err) {
+      if (i >= tries) throw err;
+    }
+    await new Promise(r => setTimeout(r, 1000 * i));
+  }
+}
+
 self.addEventListener('install', e => {
   e.waitUntil((async () => {
     const cache = await caches.open(VERSION);
@@ -88,9 +102,7 @@ self.addEventListener('install', e => {
     await Promise.all(Array.from({ length: 4 }, async () => {
       while (queue.length) {
         const [url, size] = queue.shift();
-        const res = await fetch(new Request(url, { cache: 'reload' }));
-        if (!res.ok) throw new Error(`${url}: ${res.status}`);
-        await cache.put(url, res);
+        await cache.put(url, await fetchRetry(url));
         bytes += size;
         if (Date.now() - last > 250 || !queue.length) { last = Date.now(); report({ type: 'progress', bytes, total: TOTAL, version: VERSION }); }
       }
