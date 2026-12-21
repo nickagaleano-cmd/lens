@@ -3,7 +3,8 @@
 import { $, $$, clamp, icon, toast, store, uid, canvasToBlob, decodeImage, openSheet, shutterSound, primeAudio, makeCanvas, freeCanvas, sleep, onTaps } from './util.js';
 import { Camera, DemoSource } from './camera.js';
 import { Framer } from './framing.js';
-import { MODES, MODE } from './score.js';
+import { MODES, MODE, iou } from './score.js';
+import { aesthetic, aestheticReady } from './aesthetic.js';
 import { POSES, figureSVG, poseMatch } from './poses.js';
 import { initVision, visionStatus, onVisionStatus, call, stopVision, segmentPerson } from './vision.js';
 import { listPhotos, getOriginal, addPhoto, savePhoto, putMask, pack, unpack } from './db.js';
@@ -814,7 +815,11 @@ async function sendFrame(now) {
     const v = viewState();
     if (!snapAnim && v.Z === view0.Z && v.px === view0.px && v.py === view0.py) {
       result = res;
-      if (guideOn()) framer.update(res, F.w / F.h, t, { moving: t - lastFastAt < 450 });
+      if (guideOn()) {
+        applyAesPick(res, t);
+        framer.update(res, F.w / F.h, t, { moving: t - lastFastAt < 450 });
+        scoreAesthetics(res, t);
+      }
     }
     if (res.hist) drawHistogram(res.hist, res.clipHi);
     zebraMask = res.zebra ? zebraFrom(res.zebra) : null;
@@ -822,6 +827,33 @@ async function sendFrame(now) {
     // A broken worker (e.g. GPU context lost after backgrounding) → restart it.
     if (++vErrors >= 3) { vErrors = 0; stopVision(); initVision(); }
   } finally { busy = false; }
+}
+
+// Aesthetic re-ranking: every ~1.5 s while the phone is steady, the NIMA model
+// (own worker) rates the top few framings; its favourite is preferred for a
+// few seconds. If the model is unavailable this simply never kicks in.
+let aesPick = null, aesBusy = false, lastAes = 0;
+function applyAesPick(res, t) {
+  if (!aesPick || t - aesPick.t > 3000 || res.stay || !res.alts?.length) return;
+  const m = res.alts.find(a => iou(a.c, aesPick.c) > 0.6);
+  if (m) res.crop = m.c;
+}
+async function scoreAesthetics(res, t) {
+  if (aesBusy || !aestheticReady() || !res.alts || res.alts.length < 2 || t - lastAes < 1500 || t - lastFastAt < 600) return;
+  aesBusy = true; lastAes = t;
+  try {
+    const A = anaCanvas.width / anaCanvas.height, alts = res.alts;
+    const bmp = await createImageBitmap(anaCanvas); // snapshot of the frame these crops came from
+    const crops = alts.map(({ c }) => {
+      const x = clamp(c.x / A, 0, 1), y = clamp(c.y, 0, 1);
+      return { x, y, w: Math.min(1 - x, c.w / A), h: Math.min(1 - y, c.h) };
+    });
+    const scores = await aesthetic(bmp, crops, 4000);
+    if (!scores) return;
+    let bi = 0, bv = -Infinity;
+    alts.forEach((a, i) => { const v = a.score + 0.6 * (scores[i] - 5); if (v > bv) { bv = v; bi = i; } });
+    aesPick = { c: alts[bi].c, t: performance.now(), aes: scores[bi] };
+  } catch { /* rule-based framing carries on */ } finally { aesBusy = false; }
 }
 
 function roundRectPath(g, x, y, w, h, r) {
@@ -1254,6 +1286,6 @@ startCamera();
 requestAnimationFrame(tick);
 onVisionStatus(st => { if (st === 'failed') toast('Smart framing unavailable — grids and capture still work', 3000); });
 // Test hook, only with ?demo=… (the fake camera used for automated checks).
-if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get result() { return result; } };
+if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get aesPick() { return aesPick; }, get result() { return result; } };
 // Prefetch the heavier modules once the camera is up (instant later, cached for offline).
 setTimeout(() => { lib(); import('./editor.js'); renderMod(); }, 2500);

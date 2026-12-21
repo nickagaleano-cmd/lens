@@ -117,7 +117,7 @@ function buildScene(det, g, W, H, vfp) {
     const [x0, y0] = fromGrid(st.sal.gx - st.sal.gw / 2, st.sal.gy - st.sal.gh / 2), [x1, y1] = fromGrid(st.sal.gx + st.sal.gw / 2, st.sal.gy + st.sal.gh / 2);
     sal = { box: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, anchor: { x: (x0 + x1) / 2, y: (y0 + y1) / 2 }, conc: st.sal.conc };
   }
-  return { A, people, objects, faces, horizon, sal, grad: { mean: st.mean, boxMean: st.boxMean }, stats: st, toGrid };
+  return { A, people, objects, faces, horizon, sal, grad: { mean: st.mean, boxMean: st.boxMean }, lum: { mean: st.lumMean, clip: st.clipMean }, stats: st, toGrid };
 }
 
 let prevTiny = null;
@@ -209,11 +209,16 @@ const H = {
       if (want.framing && M.framing !== false) {
         const s = pickSubject(mode, scene);
         if (s) {
-          const { best, view } = bestCrop(s, scene, { live: true, prev });
+          const { best, view, all } = bestCrop(s, scene, { live: true, prev });
           // "Good enough" counts: if the current framing scores within a small
           // margin of the best candidate, suggest staying put (box goes green).
           const stay = best.score - view.score < 0.35;
           out.crop = stay ? view.c : best.c; out.score = best.score; out.viewScore = view.score; out.kind = s.kind; out.resolved = s.mode;
+          out.stay = stay;
+          // a few distinct runners-up, so the aesthetic model can weigh in
+          const alts = [];
+          for (const r of all) { if (alts.length === 3) break; if (!alts.some(a => iou(a.c, r.c) > 0.6)) alts.push({ c: r.c, score: r.score }); }
+          out.alts = alts;
           out.box = s.box || null;
         }
       }
@@ -277,21 +282,21 @@ const H = {
         r = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
       }
       const sharp = sharpness(scene.stats.L, g.w, g.h, r);
-      let eyes = null, faces = 0;
+      let eyes = null, smile = null, faces = 0;
       if (face) {
         try {
           const fr = face.detect(bmp);
           faces = fr.faceBlendshapes?.length || 0;
           if (faces) {
-            eyes = Math.min(...fr.faceBlendshapes.map(b => {
-              const c = Object.fromEntries(b.categories.map(k => [k.categoryName, k.score]));
-              return 1 - Math.max(c.eyeBlinkLeft ?? 0, c.eyeBlinkRight ?? 0);
-            }));
+            const shapes = fr.faceBlendshapes.map(b => Object.fromEntries(b.categories.map(k => [k.categoryName, k.score])));
+            // the shot is only as good as its worst blink; smiles average over everyone
+            eyes = Math.min(...shapes.map(c => 1 - Math.max(c.eyeBlinkLeft ?? 0, c.eyeBlinkRight ?? 0)));
+            smile = shapes.reduce((t, c) => t + ((c.mouthSmileLeft ?? 0) + (c.mouthSmileRight ?? 0)) / 2, 0) / shapes.length;
           }
         } catch { /* no faces */ }
       }
       const framing = s ? bestCrop(s, scene, { live: false }).view.score : 0;
-      out.push({ sharp, eyes, faces, framing });
+      out.push({ sharp, eyes, smile, faces, framing });
       bmp.close();
     }
     return out;

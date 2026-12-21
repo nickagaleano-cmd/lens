@@ -22,10 +22,10 @@ export function showInstall({ force = false } = {}) {
       ? `<li>Tap <b>⋯</b> (or the compass icon) and choose <b>Open in Safari</b> — apps like WhatsApp can’t install web apps.</li>
          <li>In Safari, wait for <b>Ready offline</b>, then tap <b>Share</b> ${SHARE} › <b>Add to Home Screen</b>.</li>`
       : isIOS
-        ? `<li>Wait for <b>Ready offline</b> below (about 37 MB, once).</li>
+        ? `<li>Wait for <b>Ready offline</b> below (about 50 MB, once).</li>
            <li>Tap <b>Share</b> ${SHARE} in Safari’s toolbar, then <b>Add to Home Screen</b>.</li>
            <li>Open <b>Lens</b> from your Home Screen — from then on it works with no internet.</li>`
-        : `<li>Wait for <b>Ready offline</b> below (about 37 MB, once).</li>
+        : `<li>Wait for <b>Ready offline</b> below (about 50 MB, once).</li>
            <li>Tap <b>Install</b> below, or your browser menu › <b>Install app</b> / <b>Add to Home screen</b>.</li>`;
     s.innerHTML = `<div class="install">
         <div class="logo"></div>

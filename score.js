@@ -221,6 +221,13 @@ export function scoreCrop(c, s, scene, { live = true, prev = null } = {}) {
     }
   }
 
+  // Sharpness: keep the crisp, in-focus part of the scene; drop soft areas.
+  if (scene.grad && scene.grad.mean > 0) parts.sharp = 0.35 * clamp(Math.log((scene.grad.boxMean(c) + 1) / (scene.grad.mean + 1)), -1, 1);
+  // Exposure: a well-exposed crop (mid-tones, few blown or crushed pixels).
+  if (scene.lum) {
+    const m = scene.lum.mean(c) / 255, clip = scene.lum.clip(c);
+    parts.exposure = 0.4 * (1 - Math.min(1, Math.abs(m - 0.47) / 0.35)) - 1.5 * clip;
+  }
   // Background clutter at the edges (busy detail sliced by the frame).
   if (scene.grad) parts.clutter = -(M.clutter ?? 0.8) * clamp((edgeEnergy(c, scene) - 1.15) * 0.6, 0, 1.2);
 
@@ -290,17 +297,22 @@ export function imageStats(rgba, w, h, toGrid) {
     G[i] = m; sum += m; sx += x * m; sy += y * m; sxx += x * x * m; syy += y * y * m;
     if (Math.abs(gy) > 2 * Math.abs(gx)) { row[y] += Math.abs(gy); (x < w / 2 ? rowL : rowR)[y] += Math.abs(gy); }
   }
-  // integral image of G
-  const ii = new Float64Array((w + 1) * (h + 1));
-  for (let y = 0; y < h; y++) { let acc = 0; for (let x = 0; x < w; x++) { acc += G[y * w + x]; ii[(y + 1) * (w + 1) + x + 1] = ii[y * (w + 1) + x + 1] + acc; } }
+  // integral images: gradient (detail), luma and clipped pixels (exposure)
+  const integral = f => {
+    const ii = new Float64Array((w + 1) * (h + 1));
+    for (let y = 0; y < h; y++) { let acc = 0; for (let x = 0; x < w; x++) { acc += f(y * w + x); ii[(y + 1) * (w + 1) + x + 1] = ii[y * (w + 1) + x + 1] + acc; } }
+    return ii;
+  };
+  const ii = integral(i => G[i]), iiL = integral(i => L[i]), iiC = integral(i => (L[i] > 250 || L[i] < 4 ? 1 : 0));
   const mean = sum / (w * h);
-  const boxMean = b => {
+  const boxOf = (tab, fallback) => b => {
     let [x0, y0] = toGrid(b.x, b.y), [x1, y1] = toGrid(b.x + b.w, b.y + b.h);
     x0 = clamp(Math.round(x0), 0, w); x1 = clamp(Math.round(x1), 0, w); y0 = clamp(Math.round(y0), 0, h); y1 = clamp(Math.round(y1), 0, h);
-    if (x1 <= x0 || y1 <= y0) return mean;
-    const W = w + 1, s = ii[y1 * W + x1] - ii[y0 * W + x1] - ii[y1 * W + x0] + ii[y0 * W + x0];
+    if (x1 <= x0 || y1 <= y0) return fallback;
+    const W = w + 1, s = tab[y1 * W + x1] - tab[y0 * W + x1] - tab[y1 * W + x0] + tab[y0 * W + x0];
     return s / ((x1 - x0) * (y1 - y0));
   };
+  const boxMean = boxOf(ii, mean), lumMean = boxOf(iiL, 128), clipMean = boxOf(iiC, 0);
   // horizon: strongest near-horizontal edge row, with left/right halves for tilt
   const smooth = a => a.map((v, i) => (a[i - 1] ?? v) * 0.25 + v * 0.5 + (a[i + 1] ?? v) * 0.25);
   const R = smooth(Array.from(row)), RL = smooth(Array.from(rowL)), RR = smooth(Array.from(rowR));
@@ -321,7 +333,7 @@ export function imageStats(rgba, w, h, toGrid) {
     const conc = 1 - (sdx / w + sdy / h); // higher = more concentrated
     if (conc > 0.45) sal = { gx: cx, gy: cy, gw: sdx * 2.4, gh: sdy * 2.4, conc };
   }
-  return { L, w, h, mean, boxMean, horizon, sal };
+  return { L, w, h, mean, boxMean, lumMean, clipMean, horizon, sal };
 }
 
 // Variance of the Laplacian over a region (sharpness), on the luma grid.

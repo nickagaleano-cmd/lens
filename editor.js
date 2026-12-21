@@ -4,7 +4,7 @@
 import { $, $$, clamp, icon, toast, makeCanvas, freeCanvas, confirmSheet, askText, openSheet, canvasToBlob, onTaps, esc, dimsOf } from './util.js';
 import { Renderer, withShared, outputSize, geoInfo, normalizeEdits, LOOK_KEYS, HSL_COLORS, MASK_ADJ, DEFAULT_EDITS } from './gl.js';
 import { compose } from './borders.js';
-import { PRESETS, LIGHT, COLOR, SPLIT, DETAIL, PORTRAIT, BORDERS, loadCustomPresets, saveCustomPreset, deleteCustomPreset, applyLook, presetName } from './presets.js';
+import { PRESETS, LIGHT, COLOR, SPLIT, GRADE_WHEELS, DETAIL, PORTRAIT, BORDERS, loadCustomPresets, saveCustomPreset, deleteCustomPreset, applyLook, presetName } from './presets.js';
 import { analyzeStill, segmentPerson } from './vision.js';
 import { seedFor, loadMask } from './render.js';
 import { CurveEditor } from './curves.js';
@@ -15,7 +15,7 @@ import { FULL as FULL_CROP, geoKeyOf, sameCrop, isFull, smartValid, pickFrame } 
 
 const FULL = Object.freeze({ x: 0, y: 0, w: 1, h: 1 });
 const RATIOS = [['free', 'Free', null], ['orig', 'Original', 'orig'], ['1:1', '1:1', 1], ['4:5', '4:5', 4 / 5], ['3:4', '3:4', 3 / 4], ['9:16', '9:16', 9 / 16], ['16:9', '16:9', 16 / 9]];
-const TABS = [['presets', 'Presets'], ['light', 'Light'], ['color', 'Color'], ['hsl', 'HSL'], ['curves', 'Curves'], ['detail', 'Detail'], ['masks', 'Masks'], ['portrait', 'Portrait'], ['crop', 'Crop'], ['border', 'Border']];
+const TABS = [['presets', 'Presets'], ['light', 'Light'], ['color', 'Color'], ['hsl', 'HSL'], ['grade', 'Grading'], ['curves', 'Curves'], ['detail', 'Detail'], ['masks', 'Masks'], ['portrait', 'Portrait'], ['crop', 'Crop'], ['border', 'Border']];
 const ADJ_LABEL = { exposure: 'Exposure', contrast: 'Contrast', saturation: 'Saturation', warmth: 'Warmth', clarity: 'Clarity', tint: 'Tint', highlights: 'Highlights', shadows: 'Shadows' };
 const getP = (o, k) => k.split('.').reduce((a, p) => a?.[p], o);
 const setP = (o, k, v) => { const ps = k.split('.'), last = ps.pop(); ps.reduce((a, p) => a[p], o)[last] = v; };
@@ -200,7 +200,7 @@ export class Editor {
     this.cropEl.hidden = tab !== 'crop';
     this.tool.replaceChildren();
     this.tool.className = 'tool-' + tab;
-    ({ presets: () => this._presetsUI(), light: () => this._sliders('light', LIGHT), color: () => this._sliders('color', [...COLOR, ...SPLIT]),
+    ({ presets: () => this._presetsUI(), light: () => this._sliders('light', LIGHT), color: () => this._sliders('color', COLOR), grade: () => this._gradeUI(),
       hsl: () => this._hslUI(), curves: () => this._curvesUI(), detail: () => this._sliders('detail', DETAIL), masks: () => this._masksUI(),
       portrait: () => this._portraitUI(), crop: () => this._cropUI(), border: () => this._borderUI() })[tab]();
     this.draw();
@@ -246,8 +246,58 @@ export class Editor {
     out.textContent = fmt(get());
     input.oninput = () => { set(+input.value); out.textContent = fmt(input.value); onInput?.(); this.draw(); };
     input.onchange = () => this.commit(`${prefix}${label} ${fmt(input.value)}`);
-    onTaps(out, { double: () => { set(dflt()); input.value = get(); out.textContent = fmt(get()); onInput?.(); this.commit(`${prefix}${label} reset`); this.draw(); } });
+    const reset = () => { set(dflt()); input.value = get(); out.textContent = fmt(get()); onInput?.(); this.commit(`${prefix}${label} reset`); this.draw(); };
+    onTaps(out, { double: reset });
+    // tap the slider's name to reset it
+    lab.setAttribute('role', 'button'); lab.title = 'Tap to reset';
+    lab.onclick = reset;
     return row;
+  }
+
+  // ---------- colour grading: shadows / midtones / highlights wheels ----------
+  _gradeUI() {
+    const wrap = document.createElement('div');
+    wrap.className = 'grade-wheels';
+    const sp = this.e.split;
+    const ang = deg => ((deg - 90) * Math.PI) / 180; // 0° (red) at the top
+    for (const [hk, sk, label] of GRADE_WHEELS) {
+      const cell = document.createElement('div');
+      cell.className = 'wheel';
+      cell.innerHTML = `<div class="disc"><canvas width="168" height="168"></canvas><i></i></div><span></span>`;
+      const cv = $('canvas', cell), disc = $('.disc', cell), dot = $('i', cell), cap = $('span', cell);
+      const g = cv.getContext('2d'), R = 84;
+      for (let d = 0; d < 360; d += 2) {
+        g.beginPath(); g.moveTo(R, R); g.arc(R, R, R, ang(d), ang(d + 2.6)); g.closePath();
+        g.fillStyle = `hsl(${d},85%,55%)`; g.fill();
+      }
+      const rg = g.createRadialGradient(R, R, 0, R, R, R);
+      rg.addColorStop(0, 'rgba(128,128,128,1)'); rg.addColorStop(1, 'rgba(128,128,128,0)');
+      g.fillStyle = rg; g.beginPath(); g.arc(R, R, R, 0, Math.PI * 2); g.fill();
+      const place = () => {
+        const a = ang(sp[hk]), r = (sp[sk] / 100) * 44;
+        dot.style.left = `${50 + Math.cos(a) * r}%`; dot.style.top = `${50 + Math.sin(a) * r}%`;
+        dot.style.background = sp[sk] ? `hsl(${sp[hk]},85%,60%)` : '#fff';
+        cap.textContent = sp[sk] ? `${label} ${Math.round(sp[sk])}` : label;
+        cell.classList.toggle('set', !!sp[sk]);
+      };
+      let dragging = false;
+      const at = e => {
+        const b = disc.getBoundingClientRect(), dx = e.clientX - (b.left + b.width / 2), dy = e.clientY - (b.top + b.height / 2);
+        sp[hk] = Math.round(((Math.atan2(dy, dx) * 180) / Math.PI + 90 + 360) % 360);
+        sp[sk] = Math.round(Math.min(100, (Math.hypot(dx, dy) / (b.width * 0.44)) * 100));
+        place(); this.draw();
+      };
+      disc.onpointerdown = e => { dragging = true; disc.setPointerCapture(e.pointerId); at(e); };
+      disc.onpointermove = e => { if (dragging) at(e); };
+      disc.onpointerup = disc.onpointercancel = () => { if (!dragging) return; dragging = false; this.commit(`${label} grade`); };
+      // tap the name to reset this wheel
+      cap.setAttribute('role', 'button');
+      cap.onclick = () => { sp[sk] = 0; place(); this.commit(`${label} grade reset`); this.draw(); };
+      place();
+      wrap.append(cell);
+    }
+    this.tool.append(wrap);
+    this._sliders('grade', SPLIT);
   }
 
   // ---------- presets ----------
@@ -414,12 +464,17 @@ export class Editor {
   }
 
   // ---------- auto enhance ----------
-  autoEnhance() {
-    const look = autoLook(this.small);
+  // AI Auto: histogram-based look, tuned for what's in the photo (people, food,
+  // landscape, night) using the on-device scene detection. Works without it too.
+  async autoEnhance() {
+    toast('Auto enhancing…', 3000);
+    const scene = await Promise.race([analyzeStill(this.small).catch(() => null), new Promise(r => setTimeout(() => r(null), 3500))]);
+    const { _scene, ...look } = autoLook(this.small, scene?.resolved || scene?.kind || null);
     Object.assign(this.e, look);
     this.commit('Auto enhance');
     this.setTab(this.tab === 'crop' ? 'light' : this.tab);
-    toast('Auto enhanced — tweak anything, or undo');
+    const what = { portrait: 'portrait', fullbody: 'portrait', group: 'group', person: 'portrait', food: 'food', landscape: 'landscape', pet: 'pet', night: 'night' }[_scene] || null;
+    toast(what ? `Auto enhanced for a ${what} — tweak anything, or undo` : 'Auto enhanced — tweak anything, or undo');
   }
 
   // ---------- crop ----------

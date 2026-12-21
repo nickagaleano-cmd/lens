@@ -6,6 +6,7 @@ import { makeDerived, exportFile, renderPhoto, EXPORT_SIZES } from './render.js'
 import { normalizeEdits, freshEdits, withShared, geoInfo } from './gl.js';
 import { PRESETS, loadCustomPresets, applyLook } from './presets.js';
 import { analyzeStill, scoreBurst } from './vision.js';
+import { aesthetic } from './aesthetic.js';
 import { iou } from './score.js';
 import { FULL as FULL_CROP, geoKeyOf, geoCanvas, pickFrame, smartValid, sameCrop } from './frames.js';
 
@@ -212,6 +213,7 @@ async function libraryMenu() {
     const item = (ic, label, fn) => { const b = document.createElement('button'); b.className = 'menu-row'; b.innerHTML = `${icon(ic)}<span>${label}</span>`; b.onclick = () => { close(); fn(); }; menu.append(b); };
     item('box', 'Back up library (.zip)', doBackup);
     item('upload', 'Restore from backup', () => $('#backup-in').click());
+    item('star', 'Find best photos', findBestPhotos);
     item('auto', 'Find better crops', rescoreAll);
     item('plus', 'Import from Photos', () => $('#file-in').click());
     $('[data-st]', s).textContent = await storageLine();
@@ -592,6 +594,31 @@ async function dismissSuggestion(rec) {
 }
 
 // ============================================================ best shot (after a burst)
+// ============================================================ AI ranking (burst best shot, best photos)
+// Raw per-photo signals: sharpness, open eyes, smiles, framing (MediaPipe +
+// rules) and an aesthetic score (NIMA). Any model can be missing: aesthetic
+// falls back to null, and the rule-based signals still rank the photos.
+async function scoreImages(imgs) {
+  const vis = await scoreBurst(imgs).catch(() => null);
+  if (!vis) return null;
+  const aes = [];
+  for (const im of imgs) aes.push((await aesthetic(im).catch(() => null))?.[0] ?? null);
+  return vis.map((v, i) => ({ ...v, aes: aes[i] }));
+}
+// Normalises across the whole set and adds total (0–1).
+function combineScores(list) {
+  const norm = vals => { const lo = Math.min(...vals), hi = Math.max(...vals); return vals.map(v => (hi > lo ? (v - lo) / (hi - lo) : 0.5)); };
+  const sharp = norm(list.map(s => Math.log10(1 + s.sharp))), fr = norm(list.map(s => s.framing));
+  list.forEach((s, i) => {
+    const eyes = s.faces ? s.eyes ?? 0.7 : 0.7, smile = s.faces ? s.smile ?? 0 : 0.3;
+    const aes = s.aes != null ? clamp((s.aes - 3.5) / 3, 0, 1) : null;
+    s.total = aes != null
+      ? 0.28 * sharp[i] + 0.2 * eyes + 0.1 * smile + 0.14 * fr[i] + 0.28 * aes
+      : 0.45 * sharp[i] + 0.3 * eyes + 0.1 * smile + 0.15 * fr[i];
+  });
+  return list;
+}
+
 export async function bestShot(ids) {
   await reload();
   const recs = ids.map(id => photos.find(p => p.id === id)).filter(Boolean);
@@ -599,17 +626,17 @@ export async function bestShot(ids) {
   toast('Picking the best shot…', 8000);
   const imgs = [];
   for (const r of recs) imgs.push(await decodeImage(await getPreview(r.id)));
-  const scores = await scoreBurst(imgs).catch(() => null);
+  const scores = await scoreImages(imgs).catch(() => null);
   imgs.forEach(i => i.close?.());
   hideToast();
   if (!scores) return;
-  const maxS = Math.max(...scores.map(s => s.sharp)) || 1;
-  const fs = scores.map(s => s.framing), fmin = Math.min(...fs), fmax = Math.max(...fs);
-  const total = scores.map(s => 0.45 * (s.sharp / maxS) + 0.35 * (s.eyes ?? 0.7) + 0.2 * (fmax > fmin ? (s.framing - fmin) / (fmax - fmin) : 0.5));
+  combineScores(scores);
+  const total = scores.map(s => s.total);
+  const aesOK = scores.some(s => s.aes != null);
   let best = total.indexOf(Math.max(...total));
   const urlsB = recs.map(r => URL.createObjectURL(unpack(r.thumb)));
   await openSheet((s, close) => {
-    s.innerHTML = `<h2>Best shot</h2><p>Scored on sharpness, open eyes and framing. Tap another to choose it.</p><div class="burst-row"></div>
+    s.innerHTML = `<h2>Best shot</h2><p>Ranked on your phone by sharpness, open eyes, smiles, framing${aesOK ? ' and an aesthetics model' : ''}. Tap another to choose it.</p><div class="burst-row"></div>
       <div class="btns"><button class="btn primary" data-keep></button><button class="btn" data-all>Keep all ${recs.length}</button></div>`;
     const row = $('.burst-row', s);
     const draw = () => {
@@ -617,7 +644,7 @@ export async function bestShot(ids) {
         const b = document.createElement('button');
         b.className = 'burst-cell' + (i === best ? ' on' : '');
         const sc = scores[i];
-        b.innerHTML = `<img alt=""><span class="score">${Math.round(total[i] * 100)}</span>${i === total.indexOf(Math.max(...total)) ? '<span class="tag">Best</span>' : ''}${sc.faces && sc.eyes != null && sc.eyes < 0.5 ? '<span class="tag warn">Eyes closed</span>' : ''}`;
+        b.innerHTML = `<img alt=""><span class="score">${Math.round(total[i] * 100)}</span>${i === total.indexOf(Math.max(...total)) ? '<span class="tag">⭐ Best</span>' : ''}${sc.faces && sc.eyes != null && sc.eyes < 0.5 ? '<span class="tag warn">Eyes closed</span>' : ''}`;
         b.firstElementChild.src = urlsB[i];
         b.onclick = () => { best = i; draw(); };
         return b;
@@ -635,4 +662,60 @@ export async function bestShot(ids) {
     };
   });
   urlsB.forEach(u => URL.revokeObjectURL(u));
+}
+
+// "Find best photos": ranks the library (most recent 300) and shows the top picks.
+async function findBestPhotos() {
+  await reload();
+  const recs = photos.slice().sort((a, b) => b.created - a.created).slice(0, 300);
+  if (recs.length < 2) { toast('Take a few photos first'); return; }
+  const scored = [];
+  for (let i = 0; i < recs.length; i += 8) {
+    toast(`Ranking your photos… ${Math.min(i + 8, recs.length)} of ${recs.length}`, 60000);
+    const batch = recs.slice(i, i + 8), imgs = [];
+    for (const r of batch) { try { imgs.push(await decodeImage(await getPreview(r.id))); } catch { imgs.push(null); } }
+    const ok = batch.filter((_, k) => imgs[k]), okImgs = imgs.filter(Boolean);
+    const sc = okImgs.length ? await scoreImages(okImgs) : [];
+    okImgs.forEach(x => x.close?.());
+    if (!sc) { toast('Couldn’t rank photos — the on-device models didn’t load'); return; }
+    sc.forEach((v, k) => scored.push({ rec: ok[k], ...v }));
+    if (app.screen() === 'camera') { hideToast(); return; }
+  }
+  hideToast();
+  combineScores(scored).sort((a, b) => b.total - a.total);
+  const n = Math.min(12, Math.max(3, Math.round(scored.length * 0.2)));
+  const top = scored.slice(0, n), aesOK = scored.some(s => s.aes != null);
+  const urls = top.map(t => URL.createObjectURL(unpack(t.rec.thumb)));
+  await openSheet((s, close) => {
+    s.innerHTML = `<h2>Best photos</h2><p>Your top ${top.length} of ${scored.length}, ranked on your phone by sharpness, open eyes, smiles, framing${aesOK ? ' and an aesthetics model' : ''}. Tap one to open it.</p>
+      <div class="pick-grid"></div>
+      <div class="btns"><button class="btn primary" data-fav>♥ Add these to Favorites</button><button class="btn" data-crops>Find better crops for these</button></div>`;
+    const grid = $('.pick-grid', s);
+    top.forEach((t, i) => {
+      const b = document.createElement('button');
+      b.className = 'burst-cell on';
+      b.innerHTML = `<img alt=""><span class="score">${Math.round(t.total * 100)}</span>${i < 3 ? '<span class="tag">⭐</span>' : ''}${t.faces && t.eyes != null && t.eyes < 0.5 ? '<span class="tag warn">Eyes closed</span>' : ''}`;
+      b.firstElementChild.src = urls[i];
+      b.onclick = () => { close(); openViewerFor(t.rec); };
+      grid.append(b);
+    });
+    $('[data-fav]', s).onclick = async () => {
+      for (const t of top) { t.rec.fav = true; await savePhoto(t.rec); }
+      close(); await reload(); render();
+      toast(`Added ${top.length} to Favorites`);
+    };
+    $('[data-crops]', s).onclick = async () => {
+      close();
+      let found = 0, i = 0;
+      for (const t of top) {
+        toast(`Looking for better crops… ${++i} of ${top.length}`, 60000);
+        try { const sg = await suggestFor(t.rec); if (sg.crop || sg.straighten != null) found++; } catch { /* skip */ }
+      }
+      await reload();
+      if (found) F.kind = 'suggest';
+      render();
+      toast(found ? `${found} could be framed better — see Suggested (nothing is changed until you apply)` : 'These are already well framed', 3500);
+    };
+  });
+  urls.forEach(u => URL.revokeObjectURL(u));
 }

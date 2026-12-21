@@ -17,12 +17,13 @@ export const MASK_ADJ = ['exposure', 'contrast', 'saturation', 'warmth', 'clarit
 
 export const DEFAULT_EDITS = Object.freeze({
   v: 2, preset: null, strength: 80,
-  exposure: 0, contrast: 0, highlights: 0, shadows: 0, warmth: 0, tint: 0,
+  exposure: 0, brightness: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0, warmth: 0, tint: 0,
   saturation: 0, vibrance: 0, sharpness: 0, grain: 0, vignette: 0, fade: 0,
-  clarity: 0, dehaze: 0, nr: 0,
+  clarity: 0, texture: 0, dehaze: 0, nr: 0,
   curves: { m: IDENT, r: IDENT, g: IDENT, b: IDENT },
   hsl: HSL_COLORS.map(() => [0, 0, 0]),
-  split: { sh: 215, shs: 0, hi: 40, his: 0, bal: 0 },
+  // colour grading: shadow / midtone / highlight wheels (hue°, strength), balance, blending
+  split: { sh: 215, shs: 0, mh: 30, mhs: 0, hi: 40, his: 0, bal: 0, blend: 50 },
   bokeh: 0, bgExp: 0,
   masks: [],
   geo: { rot: 0, flip: false, straighten: 0, crop: { x: 0, y: 0, w: 1, h: 1 } },
@@ -82,6 +83,8 @@ uniform vec2 uTap, uOut;
 uniform float uAspect, uSeed;
 uniform float uExp, uCon, uHi, uSh, uTemp, uTint, uSat, uVib, uSharp, uGrain, uVig, uFade, uLutAmt;
 uniform float uClarity, uDehaze, uNR, uCurveOn, uHslOn, uBokeh, uBgExp, uSegOn, uShowMask;
+uniform float uBri, uWhi, uBlk, uTex, uSplitBlend;
+uniform vec3 uSplitMid;
 uniform vec3 uHsl[8];
 uniform vec3 uSplitSh, uSplitHi;
 uniform float uSplitBal;
@@ -144,6 +147,13 @@ void main() {
            + texture2D(uImg, uv + vec2(0.0, uTap.y)).rgb + texture2D(uImg, uv - vec2(0.0, uTap.y)).rgb;
     c = clamp(c + (c - n * 0.25) * uSharp * 2.0, 0.0, 1.0);
   }
+  if (uTex != 0.0) {
+    // texture = fine detail two pixels out; negative smooths it (skin), positive crisps it
+    vec2 t2 = uTap * 2.0;
+    vec3 n2 = (texture2D(uImg, uv + vec2(t2.x, 0.0)).rgb + texture2D(uImg, uv - vec2(t2.x, 0.0)).rgb
+             + texture2D(uImg, uv + vec2(0.0, t2.y)).rgb + texture2D(uImg, uv - vec2(0.0, t2.y)).rgb) * 0.25;
+    c = uTex > 0.0 ? clamp(c + (luma(c) - luma(n2)) * uTex * 1.4, 0.0, 1.0) : mix(c, n2, -uTex * 0.7);
+  }
   vec4 bA = texture2D(uBlurA, uv), bB = texture2D(uBlurB, uv);
   float detail = luma(raw) - luma(bA.rgb);
   if (uSegOn > 0.5) {
@@ -185,6 +195,11 @@ void main() {
   float y = luma(c);
   c += (uSh + lb.w) * 0.22 * (1.0 - smoothstep(0.0, 0.55, y)) + (uHi + lb.z) * 0.22 * smoothstep(0.45, 1.0, y);
   c = clamp((c - 0.5) * (1.0 + (uCon + la.y) * 0.55) + 0.5, 0.0, 1.0);
+  if (uBlk != 0.0 || uWhi != 0.0) {
+    float bp = -uBlk * 0.12, wp = 1.0 - uWhi * 0.12;
+    c = clamp((c - bp) / max(wp - bp, 0.25), 0.0, 1.0);
+  }
+  if (uBri != 0.0) c = pow(c, vec3(exp2(-uBri * 0.75)));
   float cl = uClarity + lb.x;
   if (cl != 0.0) { y = luma(c); c = clamp(c + detail * cl * 1.6 * (1.0 - abs(y - 0.5) * 1.6), 0.0, 1.0); }
   if (uCurveOn > 0.5) {
@@ -212,8 +227,10 @@ void main() {
   float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
   c = clamp(mix(vec3(y), c, 1.0 + uVib * (1.0 - sat)), 0.0, 1.0);
   y = luma(c);
-  float piv = 0.5 + uSplitBal * 0.25;
-  c = clamp(c + uSplitSh * (1.0 - smoothstep(0.0, piv, y)) + uSplitHi * smoothstep(piv, 1.0, y), 0.0, 1.0);
+  float piv = 0.5 + uSplitBal * 0.25, bw = 0.15 + uSplitBlend * 0.5;
+  float wS = 1.0 - smoothstep(piv - bw, piv + bw * 0.2, y), wH = smoothstep(piv - bw * 0.2, piv + bw, y);
+  float wM = clamp(1.0 - abs(y - piv) / (bw + 0.05), 0.0, 1.0);
+  c = clamp(c + uSplitSh * wS + uSplitMid * wM + uSplitHi * wH, 0.0, 1.0);
   if (uLutAmt > 0.0) c = mix(c, lut(c), uLutAmt);
   c = mix(c, c * 0.86 + 0.1, uFade);
   float m = max(uOut.x, uOut.y);
@@ -352,7 +369,7 @@ export function loadLutImage(name) {
 const MAIN_U = ['uImg', 'uLut', 'uCurve', 'uBlurA', 'uBlurB', 'uSeg', 'uBrush', 'uM', 'uTap', 'uOut', 'uAspect', 'uSeed',
   'uExp', 'uCon', 'uHi', 'uSh', 'uTemp', 'uTint', 'uSat', 'uVib', 'uSharp', 'uGrain', 'uVig', 'uFade', 'uLutAmt',
   'uClarity', 'uDehaze', 'uNR', 'uCurveOn', 'uHslOn', 'uBokeh', 'uBgExp', 'uSegOn', 'uShowMask',
-  'uHsl', 'uSplitSh', 'uSplitHi', 'uSplitBal', 'uMaskType', 'uMaskA', 'uMaskB', 'uMaskAdj', 'uMaskAdj2'];
+  'uHsl', 'uSplitSh', 'uSplitHi', 'uSplitBal', 'uSplitMid', 'uSplitBlend', 'uBri', 'uWhi', 'uBlk', 'uTex', 'uMaskType', 'uMaskA', 'uMaskB', 'uMaskAdj', 'uMaskAdj2'];
 
 function hueRGB(h) { // fully saturated hue → rgb offset from grey
   const f = n => { const k = (n + h / 30) % 12; return 0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1)); };
@@ -533,6 +550,7 @@ export class Renderer {
     gl.uniform1f(u.uSharp, v('sharpness')); gl.uniform1f(u.uGrain, v('grain'));
     gl.uniform1f(u.uVig, v('vignette')); gl.uniform1f(u.uFade, v('fade'));
     gl.uniform1f(u.uClarity, v('clarity')); gl.uniform1f(u.uDehaze, v('dehaze')); gl.uniform1f(u.uNR, v('nr'));
+    gl.uniform1f(u.uBri, v('brightness')); gl.uniform1f(u.uWhi, v('whites')); gl.uniform1f(u.uBlk, v('blacks')); gl.uniform1f(u.uTex, v('texture'));
     gl.uniform1f(u.uLutAmt, n && e.preset && this.lutName === e.preset ? e.strength / 100 : 0);
     // curves
     const cd = n ? curvesData(e.curves) : null;
@@ -549,7 +567,9 @@ export class Renderer {
     gl.uniform1f(u.uHslOn, hsl.some(x => x) ? 1 : 0);
     // split toning
     const sp = e.split, sh = hueRGB(sp.sh).map(x => x * n * (sp.shs / 100) * 0.35), hi = hueRGB(sp.hi).map(x => x * n * (sp.his / 100) * 0.35);
+    const mid = hueRGB(sp.mh ?? 30).map(x => x * n * ((sp.mhs ?? 0) / 100) * 0.25);
     gl.uniform3f(u.uSplitSh, ...sh); gl.uniform3f(u.uSplitHi, ...hi); gl.uniform1f(u.uSplitBal, n * sp.bal / 100);
+    gl.uniform3f(u.uSplitMid, ...mid); gl.uniform1f(u.uSplitBlend, (sp.blend ?? 50) / 100);
     // portrait
     const seg = n && this.hasSeg && e.bokeh > 0 || (n && this.hasSeg && e.bgExp);
     gl.uniform1f(u.uSegOn, seg ? 1 : 0);

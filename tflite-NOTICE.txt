@@ -1,0 +1,4 @@
+Bundled for on-device photo aesthetics (all Apache License 2.0):
+- @tensorflow/tfjs-core 4.22.0, @tensorflow/tfjs-backend-cpu 4.22.0, @tensorflow/tfjs-tflite 0.0.1-alpha.10 — Copyright Google LLC.
+- models/nima_aesthetic_fp16.tflite — NIMA (Talebi & Milanfar, 2018) MobileNet aesthetic weights from
+  idealo/image-quality-assessment, converted by litert-community/NIMA-LiteRT.

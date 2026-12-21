@@ -22,21 +22,20 @@ export const presetName = id => PRESETS.find(p => p.id === id)?.name ?? 'Origina
 
 // Slider definitions: [key, label, min, max]
 export const LIGHT = [
-  ['exposure', 'Exposure', -100, 100], ['contrast', 'Contrast', -100, 100],
+  ['exposure', 'Exposure', -100, 100], ['brightness', 'Brightness', -100, 100], ['contrast', 'Contrast', -100, 100],
   ['highlights', 'Highlights', -100, 100], ['shadows', 'Shadows', -100, 100],
+  ['whites', 'Whites', -100, 100], ['blacks', 'Blacks', -100, 100],
   ['fade', 'Fade', 0, 100], ['vignette', 'Vignette', -100, 100],
 ];
 export const COLOR = [
-  ['warmth', 'Warmth', -100, 100], ['tint', 'Tint', -100, 100],
+  ['warmth', 'Temperature', -100, 100], ['tint', 'Tint', -100, 100],
   ['saturation', 'Saturation', -100, 100], ['vibrance', 'Vibrance', -100, 100],
 ];
-export const SPLIT = [
-  ['split.sh', 'Shadow hue', 0, 360], ['split.shs', 'Shadow tint', 0, 100],
-  ['split.hi', 'Highlight hue', 0, 360], ['split.his', 'Highlight tint', 0, 100],
-  ['split.bal', 'Balance', -100, 100],
-];
+// Colour grading: three wheels (drawn by the editor) plus these two sliders.
+export const GRADE_WHEELS = [['sh', 'shs', 'Shadows'], ['mh', 'mhs', 'Midtones'], ['hi', 'his', 'Highlights']];
+export const SPLIT = [['split.bal', 'Balance', -100, 100], ['split.blend', 'Blending', 0, 100]];
 export const DETAIL = [
-  ['sharpness', 'Sharpness', 0, 100], ['clarity', 'Clarity', -100, 100],
+  ['sharpness', 'Sharpen', 0, 100], ['clarity', 'Clarity', -100, 100], ['texture', 'Texture', -100, 100],
   ['dehaze', 'Dehaze', -100, 100], ['nr', 'Noise reduction', 0, 100], ['grain', 'Grain', 0, 100],
 ];
 export const PORTRAIT = [['bokeh', 'Background blur', 0, 100], ['bgExp', 'Background light', -100, 100]];
