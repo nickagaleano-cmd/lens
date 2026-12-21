@@ -234,7 +234,8 @@ async function startCamera(facing = cam.facing) {
       snapBase = null; syncFrameTools();
       camRunning = true;
       camStartedAt = performance.now();
-      cam.track?.addEventListener('ended', () => healCamera('ended'));
+      cam.track?.addEventListener('ended', () => healCamera());
+      countFrames();
       S.facing = facing; save('facing');
       $('#start').hidden = true;
       video.classList.toggle('mirror', cam.mirrored);
@@ -252,7 +253,11 @@ async function startCamera(facing = cam.facing) {
   })();
   return camStarting;
 }
-function stopCamera() { cam.stop(); camRunning = false; framer.reset(); zebraMask = null; }
+function stopCamera() {
+  cam.stop(); camRunning = false; framer.reset(); zebraMask = null; result = null;
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  $('#focus-ring').hidden = true;
+}
 
 function showStart(e) {
   const msg = {
@@ -284,12 +289,23 @@ document.addEventListener('visibilitychange', () => {
 });
 addEventListener('pagehide', () => stopCamera());
 
-// Camera watchdog. iOS can end, mute or freeze the camera stream without any
-// page event (a call, Siri, Control Centre, another app, memory pressure) and
-// the preview just goes black. Check every 1.5 s and restart the camera; after
-// repeated failures show the "Turn on camera" screen instead of a black one.
-let lastVideoTime = -1, stalls = 0, heals = 0, healing = false;
-async function healCamera(why) {
+// Camera watchdog. iOS can end or freeze the camera stream without any page
+// event (a call, Siri, Control Centre, another app, memory pressure) and the
+// preview goes black. Frames are counted with requestVideoFrameCallback, the
+// one signal Safari reports reliably for a live camera (currentTime isn't).
+// Without that signal only a truly ended track triggers a restart, so a
+// working camera is never restarted by mistake. After repeated failures the
+// "Turn on camera" screen appears instead of a black one.
+let vfFrames = 0, vfSeen = false, vfcId = 0, lastFrames = 0, stalls = 0, heals = 0, healing = false;
+const hasVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
+function countFrames() {
+  if (!hasVFC) return;
+  if (vfcId) video.cancelVideoFrameCallback(vfcId);
+  vfSeen = false;
+  const loop = () => { vfFrames++; vfSeen = true; vfcId = video.requestVideoFrameCallback(loop); };
+  vfcId = video.requestVideoFrameCallback(loop);
+}
+async function healCamera() {
   if (healing || camStarting || screen !== 'camera' || document.hidden) return;
   healing = true;
   try {
@@ -297,17 +313,15 @@ async function healCamera(why) {
     await sleep(350);
     if (++heals > 3) { showStart({ name: 'Stalled' }); return; }
     await startCamera();
-  } finally { healing = false; stalls = 0; lastVideoTime = -1; }
+  } finally { healing = false; stalls = 0; }
 }
 setInterval(() => {
   if (screen !== 'camera' || document.hidden || !camRunning || camStarting || healing) return;
-  const tr = cam.track;
-  if (tr && (tr.readyState === 'ended' || tr.muted)) { healCamera('track'); return; }
+  if (cam.track?.readyState === 'ended') { healCamera(); return; }
   if (video.paused) video.play().catch(() => {});
-  const t = video.currentTime;
-  if (t === lastVideoTime || video.readyState < 2) { if (++stalls >= 2) healCamera('stall'); }
-  else { stalls = 0; heals = 0; }
-  lastVideoTime = t;
+  if (!vfSeen || performance.now() - camStartedAt < 4000) { lastFrames = vfFrames; return; }
+  if (vfFrames === lastFrames) { if (++stalls >= 3) healCamera(); } else { stalls = 0; heals = 0; }
+  lastFrames = vfFrames;
 }, 1500);
 video.addEventListener('pause', () => { if (screen === 'camera' && camRunning && !document.hidden) video.play().catch(() => {}); });
 
@@ -898,10 +912,17 @@ const mixHex = (a, b, t) => '#' + [0, 2, 4].map(i => Math.round(parseInt(a.slice
 // It eases to the viewfinder edge and turns green (with a slow pulse) when aligned.
 function drawOverlay(now) {
   const W = stage.clientWidth, H = stage.clientHeight;
+  // iOS can reset a canvas's state (memory pressure, camera restarts), dropping
+  // the device-pixel scale and drawing everything at 1/3 size in the corner.
+  // Re-apply the scale every frame, and resize if the canvas lost its size.
+  const dpr = Math.min(devicePixelRatio || 1, 3);
+  if (overlay.width !== Math.round(W * dpr) || overlay.height !== Math.round(H * dpr)) { overlay.width = Math.round(W * dpr); overlay.height = Math.round(H * dpr); }
+  octx.setTransform(dpr, 0, 0, dpr, 0, 0);
   octx.clearRect(0, 0, W, H);
   if (S.zebra && zebraMask) drawZebras();
   const b = framer.shown;
-  if (!guideOn() || !b) return;
+  if (!guideOn() || !b || !camRunning || !video.videoWidth || !(F.w > 40 && F.h > 40)) return;
+  if (![b.x, b.y, b.w, b.h].every(Number.isFinite) || b.w <= 0 || b.h <= 0) return;
   const t = framer.alignT, e = t * t * (3 - 2 * t);
   const lerp = (p, q) => p + (q - p) * e;
   const x = lerp(F.x + b.x * F.h, F.x + 6), y = lerp(F.y + b.y * F.h, F.y + 6);
@@ -1317,6 +1338,6 @@ startCamera();
 requestAnimationFrame(tick);
 onVisionStatus(st => { if (st === 'failed') toast('Smart framing unavailable — grids and capture still work', 3000); });
 // Test hook, only with ?demo=… (the fake camera used for automated checks).
-if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get aesPick() { return aesPick; }, get camRunning() { return camRunning; }, get heals() { return heals; }, get result() { return result; } };
+if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get aesPick() { return aesPick; }, get camRunning() { return camRunning; }, get heals() { return heals; }, get camStartedAt() { return camStartedAt; }, get vfFrames() { return vfFrames; }, get result() { return result; } };
 // Prefetch the heavier modules once the camera is up (instant later, cached for offline).
 setTimeout(() => { lib(); import('./editor.js'); renderMod(); }, 2500);

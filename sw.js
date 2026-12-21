@@ -3,12 +3,12 @@
 // the first visit. VERSION is a content hash, so any change installs a clean
 // new cache and the old one is deleted. Built by tools/build-pages.mjs
 // <precache>
-const VERSION = 'lens-cddc23d4b0';
+const VERSION = 'lens-4f3ef381d8';
 const PRECACHE = [
   ['./', 11033],
   ['aesthetic-worker.js', 2028],
   ['aesthetic.js', 1861],
-  ['app.js', 64562],
+  ['app.js', 65961],
   ['backup.js', 7812],
   ['blaze_face_short_range.tflite', 229746],
   ['borders.js', 5105],
