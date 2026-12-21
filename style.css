@@ -14,12 +14,13 @@
   --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-l: env(safe-area-inset-left, 0px);
   --safe-r: env(safe-area-inset-right, 0px);
-  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);       /* fast out, soft landing (spring-like, no overshoot) */
+  --spring: cubic-bezier(0.34, 1.3, 0.64, 1);   /* small overshoot for snaps */
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "Helvetica Neue", sans-serif;
   --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
   color-scheme: dark;
 }
-* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
 html, body {
   margin: 0; height: 100%; position: fixed; inset: 0; width: 100%; touch-action: manipulation; background: var(--bg); color: var(--text);
   font: 15px/1.35 var(--font); overflow: hidden; overscroll-behavior: none;
@@ -77,7 +78,7 @@ svg.i { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-widt
 #viewfinder {
   position: absolute; pointer-events: none;
   box-shadow: 0 0 0 200vmax rgba(0, 0, 0, 0.62);
-  transition: left .3s var(--ease), top .3s var(--ease), width .3s var(--ease), height .3s var(--ease);
+  transform-origin: 0 0;
 }
 #viewfinder.squeeze { animation: squeeze .22s var(--ease); }
 @keyframes squeeze { 40% { transform: scale(.985); } }
@@ -316,7 +317,10 @@ input[type=range]::-moz-range-thumb { width: 26px; height: 26px; border-radius: 
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 21; max-height: 80vh; overflow-y: auto;
   background: #161618; border-radius: 22px 22px 0 0; padding: 10px 18px calc(var(--safe-b) + 18px);
   animation: up .3s var(--ease);
+  will-change: transform;
 }
+.sheet.out { transform: translateY(100%); transition: transform .22s cubic-bezier(.4, 0, 1, 1); }
+#scrim.out { opacity: 0; transition: opacity .22s; }
 @keyframes up { from { transform: translateY(100%); } }
 .sheet::before { content: ""; display: block; width: 36px; height: 5px; border-radius: 3px; background: #444; margin: 0 auto 12px; }
 .sheet h2 { font-size: 17px; margin: 4px 0 12px; }
@@ -553,3 +557,25 @@ img, svg, video, canvas { -webkit-user-drag: none; }
 .snap-row { display: flex; align-items: center; gap: 6px; }
 .snap-row .snap-open { flex: 1; display: flex; align-items: center; gap: 12px; text-align: left; }
 .snap-row small { display: block; color: var(--muted); font-size: 11px; }
+
+/* ---------- native feel ---------- */
+/* instant pressed state on pointerdown (opacity only: GPU, never layout) */
+.pressed { opacity: .55 !important; }
+.cell.pressed { opacity: .7 !important; }
+/* 44 pt minimum touch targets: invisible hit-area extenders on small controls */
+.top-btn { width: 44px; height: 44px; }
+#tray-btn, .section-bar .seg, .section-bar .reset-sec, #scene-row button, .opt, .tool-chip, #modes button { position: relative; }
+#tray-btn::after, .section-bar .seg::after, .section-bar .reset-sec::after, #scene-row button::after, .opt::after { content: ""; position: absolute; inset: -8px -4px; }
+#modes button { min-height: 44px; }
+/* loading > 150 ms: small spinner, never a frozen screen */
+#busy { position: fixed; left: 50%; top: 50%; z-index: 40; width: 44px; height: 44px; margin: -22px 0 0 -22px; border-radius: 12px; background: rgba(28, 28, 30, .82); display: grid; place-items: center; opacity: 0; transform: scale(.8); transition: opacity .15s, transform .2s var(--ease); pointer-events: none; }
+#busy.on { opacity: 1; transform: none; }
+#busy i { width: 20px; height: 20px; border-radius: 50%; border: 2.5px solid rgba(255, 255, 255, .25); border-top-color: #fff; animation: spin .7s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+/* shutter: the shot flies into the thumbnail */
+#fly { position: fixed; left: 0; top: 0; z-index: 30; pointer-events: none; transform-origin: 0 0; background-size: cover; background-position: center; border-radius: 4px; opacity: 0; will-change: transform, opacity; }
+/* long libraries: skip layout/paint of off-screen cells */
+.cell { content-visibility: auto; contain-intrinsic-size: 130px 130px; }
+/* mode wheel follows the finger, then springs to the nearest mode */
+#modes .track { transition: transform .32s var(--spring); will-change: transform; }
+#modes.dragging .track { transition: none; }

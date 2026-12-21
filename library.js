@@ -11,7 +11,11 @@ import { iou } from './score.js';
 import { FULL as FULL_CROP, geoKeyOf, geoCanvas, pickFrame, smartValid, sameCrop } from './frames.js';
 
 let app; // { show, openEditor, refreshThumb, screen() }
-let photos = [], albums = [], view = [], urls = [];
+let photos = [], albums = [], view = [];
+// Thumbnail object URLs, kept across renders (keyed by photo + thumb version) so
+// reopening the library doesn't re-decode hundreds of images.
+const thumbUrls = new Map();
+let renderToken = 0;
 const F = { kind: 'all', album: null, from: null, to: null };
 let sort = store.get('libSort', 'new');
 let selecting = false;
@@ -57,7 +61,19 @@ export function initLibrary(api) {
 export async function reload() {
   photos = (await listPhotos()).map(p => ({ albums: [], ...p }));
   albums = await kvGet('albums', []);
+  // forget URLs of deleted photos
+  const ids = new Set(photos.map(p => p.id));
+  for (const [id, t] of thumbUrls) if (!ids.has(id)) { URL.revokeObjectURL(t.url); thumbUrls.delete(id); }
   return photos;
+}
+function thumbUrlFor(p) {
+  if (!p.thumb) return '';
+  const key = `${p.thumb.buf?.byteLength}:${p.editedAt || 0}`, hit = thumbUrls.get(p.id);
+  if (hit && hit.key === key) return hit.url;
+  if (hit) URL.revokeObjectURL(hit.url);
+  const url = URL.createObjectURL(unpack(p.thumb));
+  thumbUrls.set(p.id, { key, url });
+  return url;
 }
 function filtered() {
   let list = photos;
@@ -84,13 +100,12 @@ export async function openLibrary() {
 
 // ============================================================ grid
 function render() {
-  urls.forEach(u => URL.revokeObjectURL(u)); urls = [];
   view = filtered();
   renderFilters();
   const grid = $('#lib-grid');
-  const frag = document.createDocumentFragment();
+  let frag = document.createDocumentFragment();
   let lastMonth = '';
-  view.forEach((p, i) => {
+  const cell = (p, i) => {
     if (sort === 'new' || sort === 'old') {
       const m = new Date(p.created).toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
       if (m !== lastMonth) { lastMonth = m; const h = document.createElement('h3'); h.className = 'month'; h.textContent = m; frag.append(h); }
@@ -98,7 +113,7 @@ function render() {
     const c = document.createElement('button');
     c.className = 'cell' + (selected.has(p.id) ? ' sel' : '');
     c.setAttribute('aria-label', `Photo from ${fmtDate(p.created)}`);
-    const u = p.thumb ? URL.createObjectURL(unpack(p.thumb)) : ''; if (u) urls.push(u);
+    const u = thumbUrlFor(p);
     const badges = (p.fav ? icon('heart') : '') + (p.smart?.applied ? icon('cropSmart') : '') + (p.suggest?.crop || p.suggest?.straighten != null ? icon('auto') : '') + (p.meta?.night ? icon('moon') : '');
     c.innerHTML = `<img alt="" loading="lazy" decoding="async"><span class="tick"></span>${badges ? `<span class="badge">${badges}</span>` : ''}`;
     if (u) c.firstElementChild.src = u;
@@ -107,8 +122,20 @@ function render() {
       else openViewer(i);
     };
     frag.append(c);
-  });
+  };
+  // First screenful now, the rest a chunk per frame: the library opens instantly
+  // and stays smooth even with hundreds of photos.
+  const token = ++renderToken, FIRST = 60, CHUNK = 60;
+  view.slice(0, FIRST).forEach((p, i) => cell(p, i));
   grid.replaceChildren(frag);
+  const more = from => {
+    if (token !== renderToken || from >= view.length) return;
+    frag = document.createDocumentFragment();
+    view.slice(from, from + CHUNK).forEach((p, k) => cell(p, from + k));
+    grid.append(frag);
+    requestAnimationFrame(() => more(from + CHUNK));
+  };
+  requestAnimationFrame(() => more(FIRST));
   $('#lib-empty').hidden = view.length > 0;
   $('#lib-empty p').textContent = photos.length ? 'Nothing matches this filter.' : 'No photos yet.';
   $('#lib-sub').textContent = `${view.length} photo${view.length === 1 ? '' : 's'}`;

@@ -83,7 +83,14 @@ export class Editor {
     this._syncHistoryButtons();
     this._makePresetThumbs();
   }
-  close() { freeCanvas(this.small); this.renderer?.releaseImage(); this.overlay.hide(); }
+  close() {
+    freeCanvas(this.small); this.small = null;
+    // iOS keeps canvas memory until a canvas is shrunk: release the filter previews too
+    for (const c of this.thumbs?.values() || []) freeCanvas(c);
+    this.thumbs = new Map();
+    this.src?.close?.(); this.src = null;
+    this.renderer?.releaseImage(); this.overlay.hide();
+  }
 
   // ---------- history ----------
   commit(label = 'Edit') {

@@ -159,8 +159,8 @@
     <button id="ed-cancel" class="txt">Cancel</button>
     <div class="grp">
       <button id="ed-auto" class="icon" aria-label="Auto enhance"></button>
-      <button id="ed-undo" class="icon" aria-label="Undo"></button>
-      <button id="ed-redo" class="icon" aria-label="Redo"></button>
+      <button id="ed-undo" class="icon" aria-label="Undo" data-repeat></button>
+      <button id="ed-redo" class="icon" aria-label="Redo" data-repeat></button>
       <button id="ed-history" class="icon" aria-label="Edit history"></button>
       <button id="ed-more" class="icon" aria-label="Copy, paste and presets"></button>
     </div>
@@ -191,6 +191,8 @@
 <div id="scrim" hidden></div>
 <div id="sheet" class="sheet" hidden></div>
 <div id="toast" role="status" aria-live="polite"></div>
+<div id="busy" aria-hidden="true"><i></i></div>
+<div id="fly" aria-hidden="true"></div>
 <div id="rotate-note"><div class="logo"></div><p>Lens works in portrait.<br>Rotate your phone.</p></div>
 
 </body>

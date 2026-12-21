@@ -97,21 +97,68 @@ export function toast(msg, ms = 2200) {
 }
 export const hideToast = () => $('#toast').classList.remove('show');
 
+// Waits on `p`; if it takes longer than 150 ms a small spinner appears, so the
+// screen never looks frozen. Nested calls share one spinner.
+let busyCount = 0, busyTimer = 0;
+export async function withSpinner(p) {
+  const el = $('#busy');
+  if (busyCount++ === 0) busyTimer = setTimeout(() => el.classList.add('on'), 150);
+  try { return await p; } finally {
+    if (--busyCount === 0) { clearTimeout(busyTimer); el.classList.remove('on'); }
+  }
+}
+
+// Native-feeling taps: pressed state on pointerdown (not on click), and a
+// guard against accidental double-fires of the same button.
+export function installTapFeel() {
+  document.addEventListener('touchstart', () => {}, { passive: true }); // lets :active work on iOS
+  const PRESS = 'button, [role=button], .cell, .preset, .tool-chip';
+  let pressed = null;
+  const release = () => { pressed?.classList.remove('pressed'); pressed = null; };
+  document.addEventListener('pointerdown', e => {
+    const b = e.target.closest?.(PRESS);
+    if (!b || b.disabled) return;
+    release(); pressed = b; b.classList.add('pressed');
+  }, { passive: true, capture: true });
+  for (const ev of ['pointerup', 'pointercancel', 'dragstart']) document.addEventListener(ev, release, { passive: true, capture: true });
+  document.addEventListener('pointermove', e => {
+    if (pressed && e.buttons === 0) release();
+  }, { passive: true });
+  // a second click on the same button within 250 ms is a bounce, not a request
+  let lastEl = null, lastAt = 0;
+  document.addEventListener('click', e => {
+    const b = e.target.closest?.('button');
+    if (!b || b.dataset.repeat !== undefined || b.closest('[data-repeat]')) return;
+    const now = performance.now();
+    if (b === lastEl && now - lastAt < 250) { e.stopImmediatePropagation(); e.preventDefault(); return; }
+    lastEl = b; lastAt = now;
+  }, true);
+}
+
 // Bottom sheet. `build(sheetEl, close)` fills it; resolves with whatever close() is given.
 let closeCurrent = null;
+let sheetToken = 0;
 export function openSheet(build) {
   closeCurrent?.(undefined);
   const sheet = $('#sheet'), scrim = $('#scrim');
   return new Promise(resolve => {
+    const token = ++sheetToken;
     const close = v => {
       if (closeCurrent !== close) return;
       closeCurrent = null;
-      sheet.hidden = true; scrim.hidden = true;
-      sheet.replaceChildren();
       scrim.onclick = null;
       resolve(v);
+      // slide out (transform/opacity only), then clear — unless a new sheet opened meanwhile
+      sheet.classList.add('out'); scrim.classList.add('out');
+      setTimeout(() => {
+        if (token !== sheetToken) return;
+        sheet.hidden = true; scrim.hidden = true;
+        sheet.classList.remove('out'); scrim.classList.remove('out');
+        sheet.replaceChildren();
+      }, 220);
     };
     closeCurrent = close;
+    sheet.classList.remove('out'); scrim.classList.remove('out');
     sheet.replaceChildren();
     sheet.hidden = false; scrim.hidden = false;
     scrim.onclick = () => close(undefined);

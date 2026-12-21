@@ -1,6 +1,6 @@
 // Lens — app shell + camera screen. Library/editor/render code is loaded on
 // demand (and prefetched when idle) so the camera is up as fast as possible.
-import { $, $$, clamp, icon, toast, store, uid, canvasToBlob, decodeImage, openSheet, shutterSound, primeAudio, makeCanvas, freeCanvas, sleep, onTaps } from './util.js';
+import { $, $$, clamp, icon, toast, withSpinner, installTapFeel, store, uid, canvasToBlob, decodeImage, openSheet, shutterSound, primeAudio, makeCanvas, freeCanvas, sleep, onTaps } from './util.js';
 import { Camera, DemoSource } from './camera.js';
 import { Framer } from './framing.js';
 import { MODES, MODE, iou } from './score.js';
@@ -50,8 +50,7 @@ const renderMod = () => import('./render.js');
 const glMod = () => import('./gl.js');
 
 async function openEditor(rec) {
-  toast('Opening editor…', 4000);
-  const [{ Editor }, img] = await Promise.all([import('./editor.js'), getOriginal(rec.id).then(b => decodeImage(b))]);
+  const [{ Editor }, img] = await withSpinner(Promise.all([import('./editor.js'), getOriginal(rec.id).then(b => decodeImage(b))]));
   editor ||= new Editor({
     onDone: async (r, changed) => {
       if (changed) {
@@ -70,14 +69,14 @@ async function openEditor(rec) {
     onCancel: () => show('viewer'),
   });
   show('editor');
-  await editor.open(structuredClone(rec), img);
-  $('#toast').classList.remove('show');
+  await withSpinner(editor.open(structuredClone(rec), img));
 }
 
 // ============================================================ boot
 $('#flip').innerHTML = icon('flip');
 $('#wb-lock').innerHTML = icon('unlock');
 $('#offline-pill').innerHTML = `${icon('offline')}<span>Offline ready</span>`;
+installTapFeel();
 document.addEventListener('gesturestart', e => e.preventDefault());
 document.addEventListener('dblclick', e => e.preventDefault(), { passive: false });
 // no long-press menus (except in text fields)
@@ -135,7 +134,17 @@ function layout() {
   let fw = region.w, fh = fw / R;
   if (fh > region.h) { fh = region.h; fw = fh * R; }
   F = { x: (CW - fw) / 2, y: region.y + (region.h - fh) / 2, w: fw, h: fh };
+  const prevF = vf.dataset.f ? JSON.parse(vf.dataset.f) : null;
   Object.assign(vf.style, { left: `${F.x}px`, top: `${F.y}px`, width: `${F.w}px`, height: `${F.h}px` });
+  vf.dataset.f = JSON.stringify(F);
+  if (prevF && Math.abs(prevF.w - F.w) + Math.abs(prevF.h - F.h) + Math.abs(prevF.y - F.y) > 2) {
+    // animate the size change on the GPU: start at the old box, glide to the new one
+    vf.style.transition = 'none';
+    vf.style.transform = `translate(${prevF.x - F.x}px, ${prevF.y - F.y}px) scale(${prevF.w / F.w}, ${prevF.h / F.h})`;
+    void vf.offsetWidth;
+    vf.style.transition = 'transform .3s var(--ease)';
+    vf.style.transform = '';
+  }
   vf.style.boxShadow = S.ratio === '9:16' ? 'none' : '';
   const dpr = Math.min(devicePixelRatio || 1, 3);
   overlay.width = Math.round(CW * dpr); overlay.height = Math.round(CH * dpr);
@@ -360,7 +369,7 @@ function renderModes() {
 function centerModes() {
   const strip = $('#modes'), track = $('.track', strip), on = $('.on', track);
   if (!on) return;
-  track.style.transform = `translateX(${strip.clientWidth / 2 - (on.offsetLeft + on.offsetWidth / 2)}px)`;
+  setWheelX(strip.clientWidth / 2 - (on.offsetLeft + on.offsetWidth / 2));
 }
 function setView(id) {
   if (id === S.view) return;
@@ -383,22 +392,52 @@ function applyMode(id) {
   }
   syncChips(); syncFrameTools();
 }
-// swipe the wheel itself sideways to turn it
+// The wheel follows the finger 1:1; on release, momentum decides where it
+// lands and it springs to that mode. A tap (no drag) still picks a label.
+let wheelX = 0;
 {
-  let sw = null;
   const wheel = $('#modes');
-  wheel.addEventListener('pointerdown', e => { sw = { x: e.clientX, y: e.clientY }; swiped = false; });
-  wheel.addEventListener('pointerup', e => {
-    if (!sw) return;
-    const dx = e.clientX - sw.x, dy = e.clientY - sw.y;
-    sw = null;
-    if (Math.abs(dx) > 30 && Math.abs(dx) > Math.abs(dy)) { swiped = true; stepMode(dx < 0 ? 1 : -1); }
+  let drag = null, dragged = false;
+  wheel.addEventListener('pointerdown', e => {
+    drag = { x: e.clientX, y: e.clientY, x0: wheelX, t: performance.now(), lastX: e.clientX, lastT: performance.now(), v: 0, on: false };
+    dragged = false;
   });
-  // a swipe that ends on a label must not also count as tapping it
-  let swiped = false;
-  wheel.addEventListener('click', e => { if (swiped) { e.stopPropagation(); swiped = false; } }, true);
+  wheel.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x;
+    if (!drag.on) {
+      if (Math.abs(dx) < 6 || Math.abs(dx) < Math.abs(e.clientY - drag.y)) return;
+      drag.on = true; dragged = true;
+      wheel.setPointerCapture(e.pointerId);
+      wheel.classList.add('dragging');
+    }
+    const now = performance.now();
+    drag.v = 0.7 * drag.v + 0.3 * ((e.clientX - drag.lastX) / Math.max(1, now - drag.lastT));
+    drag.lastX = e.clientX; drag.lastT = now;
+    setWheelX(drag.x0 + dx);
+  });
+  const end = () => {
+    if (!drag) return;
+    const d = drag; drag = null;
+    wheel.classList.remove('dragging');
+    if (!d.on) return;
+    // land on the label nearest the centre where the finger let go; a quick
+    // flick that didn't get past the current mode still moves one step
+    const mid = wheel.clientWidth / 2, btns = $$('.track button', wheel);
+    let idx = 0, bd = Infinity;
+    btns.forEach((b, k) => { const dd = Math.abs(wheelX + b.offsetLeft + b.offsetWidth / 2 - mid); if (dd < bd) { bd = dd; idx = k; } });
+    const cur = VIEWS.findIndex(v => v.id === S.view);
+    if (idx === cur && Math.abs(d.v) > 0.5) idx = clamp(cur + (d.v < 0 ? 1 : -1), 0, VIEWS.length - 1);
+    const best = btns[idx]?.dataset.view || S.view;
+    if (best !== S.view) setView(best); else centerModes();
+  };
+  wheel.addEventListener('pointerup', end);
+  wheel.addEventListener('pointercancel', end);
+  // a drag that ends on a label must not also count as tapping it
+  wheel.addEventListener('click', e => { if (dragged) { e.stopPropagation(); dragged = false; } }, true);
   addEventListener('resize', () => requestAnimationFrame(centerModes));
 }
+function setWheelX(x) { wheelX = x; $('#modes .track').style.transform = `translateX(${x}px)`; }
 function stepMode(d) {
   const i = VIEWS.findIndex(v => v.id === S.view);
   setView(VIEWS[clamp(i + d, 0, VIEWS.length - 1)].id);
@@ -1141,6 +1180,30 @@ async function withFlash(run) {
   return run();
 }
 
+// The shot shrinks from the viewfinder into the thumbnail (transform/opacity only).
+function flyToThumb(canvas, rect) {
+  try {
+    const fly = $('#fly'), th = $('#thumb').getBoundingClientRect();
+    const s = Math.min(1, 240 / Math.max(canvas.width, canvas.height));
+    const c = makeCanvas(Math.max(1, Math.round(canvas.width * s)), Math.max(1, Math.round(canvas.height * s)));
+    c.getContext('2d').drawImage(canvas, 0, 0, c.width, c.height);
+    fly.style.backgroundImage = `url(${c.toDataURL('image/jpeg', 0.7)})`;
+    freeCanvas(c);
+    const st = stage.getBoundingClientRect();
+    const A = canvas.width / canvas.height;
+    let w = F.w, h = w / A; if (h > F.h) { h = F.h; w = h * A; }
+    const x0 = st.left + F.x + (F.w - w) / 2, y0 = st.top + F.y + (F.h - h) / 2;
+    Object.assign(fly.style, { width: `${w}px`, height: `${h}px`, transition: 'none', opacity: '1', transform: `translate(${x0}px, ${y0}px)` });
+    void fly.offsetWidth;
+    const k = Math.max(th.width / w, th.height / h);
+    fly.style.transition = 'transform .38s var(--ease), opacity .38s ease-in';
+    fly.style.transform = `translate(${th.left + th.width / 2 - (w * k) / 2}px, ${th.top + th.height / 2 - (h * k) / 2}px) scale(${k})`;
+    fly.style.opacity = '0.35';
+    clearTimeout(fly._t);
+    fly._t = setTimeout(() => { fly.style.transition = 'opacity .12s'; fly.style.opacity = '0'; }, 380);
+  } catch { /* purely cosmetic */ }
+}
+
 async function shoot() {
   if (shooting) return;
   shooting = true;
@@ -1173,8 +1236,10 @@ function smartCapture() {
 async function captureOne({ burst = false } = {}) {
   if (!camRunning || !cam.ready) { toast('Camera isn’t ready'); return null; }
   const { rect, smart } = smartCapture();
+  feedback();                                          // instant flash + sound
+  await new Promise(r => requestAnimationFrame(r));    // let the flash paint before the grab
   const canvas = cam.grab(rect);
-  feedback();
+  if (!burst) flyToThumb(canvas, rect);
   const { freshEdits } = await glMod();
   const edits = freshEdits();
   if (softEv) edits.exposure = Math.round(softEv * 50);
@@ -1271,12 +1336,11 @@ async function flipCamera() {
   await startCamera(cam.facing === 'user' ? 'environment' : 'user');
 }
 $('#flip').onclick = flipCamera;
-$('#thumb').onclick = async () => {
-  const list = await listPhotos();
-  const L = await lib();
+$('#thumb').onclick = () => withSpinner((async () => {
+  const [list, L] = await Promise.all([listPhotos(), lib()]);
   if (!list.length) return L.openLibrary();
-  L.openViewerFor(list[0]);
-};
+  return L.openViewerFor(list[0]);
+})());
 
 // ============================================================ navigation
 function show(name) {
