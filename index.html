@@ -54,11 +54,20 @@
     <div id="zoom-pills" role="group" aria-label="Zoom"></div>
     <div id="frame-tools">
       <button id="snap-btn" class="round-btn hide" aria-label="Snap to frame"></button>
-      <button id="guide-btn" class="round-btn" aria-label="Hide framing guide"></button>
     </div>
     <div id="night-ui" hidden><b>Hold still…</b><span class="track"><i></i></span></div>
     <div id="flash"></div>
+    <div id="screen-flash"></div>
   </div>
+
+  <header id="topbar">
+    <button id="flash-btn" class="top-btn" aria-label="Flash"></button>
+    <button id="tray-btn" class="top-btn" aria-label="More camera options" aria-expanded="false"></button>
+    <div class="grp">
+      <button id="grid-btn" class="top-btn" aria-label="Grid"></button>
+      <button id="guide-btn" class="top-btn" aria-label="Hide framing guide"></button>
+    </div>
+  </header>
 
   <div id="pose-picker" class="tray" hidden></div>
 
@@ -69,9 +78,8 @@
       <output id="ev-val">0.0</output>
       <button id="wb-lock" class="opt" hidden aria-label="Lock white balance"></button>
     </div>
-    <div id="chips" role="toolbar" aria-label="Camera options">
+    <div id="chips" role="toolbar" aria-label="Camera options" hidden>
       <button class="chip" id="c-ratio" aria-label="Aspect ratio">3:4</button>
-      <button class="chip" id="c-grid" aria-label="Grid"></button>
       <button class="chip" id="c-timer" aria-label="Timer"></button>
       <button class="chip" id="c-burst" aria-label="Burst mode"></button>
       <button class="chip" id="c-auto" aria-label="Auto-capture"></button>
@@ -79,6 +87,7 @@
       <button class="chip" id="c-pose" aria-label="Pose guides"></button>
       <button class="chip" id="c-more" aria-label="More settings"></button>
     </div>
+    <div id="scene-row" role="group" aria-label="Smart scene" hidden></div>
     <div id="modes" role="tablist" aria-label="Camera mode"></div>
     <div id="shutter-row">
       <button id="thumb" aria-label="Open library"></button>

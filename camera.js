@@ -27,6 +27,11 @@ export class Camera {
   get ready() { return this.video.videoWidth > 0 && this.video.readyState >= 2; }
   get minZoom() { return this.facing === 'environment' && this.ultraId ? 0.5 : 1; }
   get hasHwZoom() { const z = this.caps.zoom; return !!(z && z.max > z.min); }
+  get hasTorch() { return !!this.caps.torch; }
+  async setTorch(on) {
+    if (!this.hasTorch) return false;
+    try { await this.track.applyConstraints({ advanced: [{ torch: on }] }); return true; } catch { return false; }
+  }
   get hasHwExposure() { const e = this.caps.exposureCompensation; return !!(e && e.max > e.min); }
   get hasWbLock() { return !!this.caps.whiteBalanceMode?.some(m => m === 'manual' || m === 'single-shot'); }
 

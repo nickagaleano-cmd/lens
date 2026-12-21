@@ -13,9 +13,17 @@ const RATIOS = { '3:4': 3 / 4, '1:1': 1, '4:5': 4 / 5, '9:16': 9 / 16, '16:9': 1
 const RATIO_KEYS = Object.keys(RATIOS);
 const GRIDS = ['off', 'thirds', 'golden', 'center'];
 const TIMERS = [0, 3, 10];
-const DEFAULTS = { mode: 'auto', ratio: '3:4', grid: 'thirds', timer: 0, burst: false, autoCap: false, level: true, sound: true, hist: false, zebra: false, facing: 'environment', zoom: 1, ev: 0, guide: true, bias: {} };
+const DEFAULTS = { view: 'photo', smart: 'fullbody', flash: 'off', tray: false, ratioPrev: '3:4', mode: 'auto', ratio: '3:4', grid: 'thirds', timer: 0, burst: false, autoCap: false, level: true, sound: true, hist: false, zebra: false, facing: 'environment', zoom: 1, ev: 0, guide: true, bias: {} };
 const S = Object.fromEntries(Object.entries(DEFAULTS).map(([k, v]) => [k, store.get(k, v)]));
-if (!MODE[S.mode]) S.mode = 'auto';
+// The mode wheel shows four views; each picks a framing mode (and Square a ratio).
+const VIEWS = [{ id: 'photo', label: 'Photo' }, { id: 'portrait', label: 'Portrait' }, { id: 'square', label: 'Square' }, { id: 'smart', label: 'Smart' }];
+const SCENES = ['fullbody', 'group', 'street', 'food', 'landscape', 'night'];
+if (!VIEWS.some(v => v.id === S.view)) S.view = 'photo';
+if (!SCENES.includes(S.smart)) S.smart = 'fullbody';
+const modeFor = v => (v === 'portrait' ? 'portrait' : v === 'smart' ? S.smart : 'auto');
+S.mode = modeFor(S.view);
+if (S.view === 'square') S.ratio = '1:1';
+const isStandalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches;
 S.pose = null;
 const save = k => store.set(k, S[k]);
 
@@ -71,6 +79,15 @@ $('#wb-lock').innerHTML = icon('unlock');
 $('#offline-pill').innerHTML = `${icon('offline')}<span>Offline ready</span>`;
 document.addEventListener('gesturestart', e => e.preventDefault());
 document.addEventListener('dblclick', e => e.preventDefault(), { passive: false });
+// no long-press menus (except in text fields)
+document.addEventListener('contextmenu', e => { if (!e.target.closest('input, textarea')) e.preventDefault(); });
+// "haptic" feedback: a quick visual pulse on every camera button (plus a buzz where supported)
+document.addEventListener('pointerdown', e => {
+  const b = e.target.closest('#camera button');
+  if (!b) return;
+  b.classList.remove('pulse'); void b.offsetWidth; b.classList.add('pulse');
+  navigator.vibrate?.(8);
+}, { passive: true });
 addEventListener('resize', () => requestAnimationFrame(layout));
 
 // Ask iOS not to evict photos (home-screen apps are usually granted this).
@@ -92,15 +109,13 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 }
 // First open: full-screen check that the offline download finished ("Ready offline ✓"),
 // with the Add to Home Screen steps when opened in a browser tab.
-import('./first-launch.js').then(m => m.firstLaunch()).catch(() => {});
+if (!isStandalone()) import('./first-launch.js').then(m => m.firstLaunch()).catch(() => {});
 let offline = { complete: false, version: '' }, pendingReload = false;
 function onOfflineStatus(d) {
   offline = d;
   if (d.complete && store.get('offlineShown') !== d.version) {
     store.set('offlineShown', d.version);
-    const p = $('#offline-pill');
-    p.hidden = false;
-    setTimeout(() => (p.hidden = true), 4500);
+    if (isStandalone()) toast('Ready offline ✓', 2000);
   }
 }
 
@@ -110,9 +125,10 @@ function layout() {
   const safeT = safeTop();
   const ctrlH = $('#controls').offsetHeight;
   const R = RATIOS[S.ratio];
+  const topH = Math.max(safeT, 20) + $('#topbar').offsetHeight - Math.max(safeT, 0);
   const region = S.ratio === '9:16'
     ? { x: 0, y: 0, w: CW, h: CH }
-    : { x: 0, y: Math.max(safeT, 20) + 8, w: CW, h: CH - ctrlH - Math.max(safeT, 20) - 8 };
+    : { x: 0, y: topH, w: CW, h: CH - ctrlH - topH };
   let fw = region.w, fh = fw / R;
   if (fh > region.h) { fh = region.h; fw = fh * R; }
   F = { x: (CW - fw) / 2, y: region.y + (region.h - fh) / 2, w: fw, h: fh };
@@ -270,26 +286,72 @@ addEventListener('pointerup', () => { primeAudio(); if (S.level) enableMotion();
 // ============================================================ modes
 function renderModes() {
   const strip = $('#modes');
-  strip.replaceChildren(...MODES.filter(m => !m.hidden).map(m => {
+  let track = $('.track', strip);
+  if (!track) { track = document.createElement('div'); track.className = 'track'; strip.append(track); }
+  track.replaceChildren(...VIEWS.map(v => {
     const b = document.createElement('button');
-    b.textContent = m.label; b.dataset.mode = m.id;
-    b.className = m.id === S.mode ? 'on' : '';
-    b.onclick = () => setMode(m.id);
+    b.textContent = v.label; b.dataset.view = v.id; b.setAttribute('role', 'tab');
+    b.className = v.id === S.view ? 'on' : '';
+    b.setAttribute('aria-selected', String(v.id === S.view));
+    b.onclick = () => setView(v.id);
     return b;
   }));
-  requestAnimationFrame(() => $('#modes .on')?.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' }));
+  requestAnimationFrame(centerModes);
+  const row = $('#scene-row');
+  row.hidden = S.view !== 'smart';
+  if (!row.hidden) row.replaceChildren(...SCENES.map(id => {
+    const b = document.createElement('button');
+    b.textContent = MODE[id].label; b.className = id === S.smart ? 'on' : '';
+    b.onclick = () => { S.smart = id; save('smart'); applyMode(id); renderModes(); };
+    return b;
+  }));
 }
-function setMode(id) {
-  if (id === S.mode) return;
-  S.mode = id; save('mode');
-  framer.reset(); framer.bias = S.bias[id] || null;
-  renderModes(); syncChips();
-  if (wantsVision()) initVision();
-  if (id === 'night') toast('Night: hold still — 6 frames are stacked to cut noise', 2500);
+// keep the active label centred under the shutter, like a wheel
+function centerModes() {
+  const strip = $('#modes'), track = $('.track', strip), on = $('.on', track);
+  if (!on) return;
+  track.style.transform = `translateX(${strip.clientWidth / 2 - (on.offsetLeft + on.offsetWidth / 2)}px)`;
+}
+function setView(id) {
+  if (id === S.view) return;
+  const was = S.view;
+  S.view = id; save('view');
+  let reframe = false;
+  if (id === 'square') { if (S.ratio !== '1:1') S.ratioPrev = S.ratio; S.ratio = '1:1'; reframe = true; }
+  else if (was === 'square') { S.ratio = S.ratioPrev && S.ratioPrev !== '1:1' ? S.ratioPrev : '3:4'; reframe = true; }
+  save('ratio'); save('ratioPrev');
+  applyMode(modeFor(id));
+  renderModes();
+  if (reframe) { layout(); framer.reset(); }
+}
+function applyMode(id) {
+  if (id !== S.mode) {
+    S.mode = id; save('mode');
+    framer.reset(); framer.bias = S.bias[id] || null;
+    if (wantsVision()) initVision();
+    if (id === 'night') toast('Night: hold still — 6 frames are stacked to cut noise', 2500);
+  }
+  syncChips(); syncFrameTools();
+}
+// swipe the wheel itself sideways to turn it
+{
+  let sw = null;
+  const wheel = $('#modes');
+  wheel.addEventListener('pointerdown', e => { sw = { x: e.clientX, y: e.clientY }; swiped = false; });
+  wheel.addEventListener('pointerup', e => {
+    if (!sw) return;
+    const dx = e.clientX - sw.x, dy = e.clientY - sw.y;
+    sw = null;
+    if (Math.abs(dx) > 30 && Math.abs(dx) > Math.abs(dy)) { swiped = true; stepMode(dx < 0 ? 1 : -1); }
+  });
+  // a swipe that ends on a label must not also count as tapping it
+  let swiped = false;
+  wheel.addEventListener('click', e => { if (swiped) { e.stopPropagation(); swiped = false; } }, true);
+  addEventListener('resize', () => requestAnimationFrame(centerModes));
 }
 function stepMode(d) {
-  const shown = MODES.filter(m => !m.hidden), i = shown.findIndex(m => m.id === S.mode);
-  setMode(shown[clamp(i + d, 0, shown.length - 1)].id);
+  const i = VIEWS.findIndex(v => v.id === S.view);
+  setView(VIEWS[clamp(i + d, 0, VIEWS.length - 1)].id);
 }
 const framingOn = () => MODE[S.mode].framing !== false;
 const guideOn = () => framingOn() && S.guide;
@@ -299,13 +361,20 @@ const wantsVision = () => guideOn() || !!S.pose || S.hist || S.zebra;
 function syncChips() {
   $('#c-ratio').textContent = S.ratio;
   const gridLabel = { off: '', thirds: '⅓', golden: 'φ', center: '+' }[S.grid];
-  $('#c-grid').innerHTML = icon('grid') + (gridLabel ? `<span class="sub">${gridLabel}</span>` : '');
-  $('#c-grid').classList.toggle('on', S.grid !== 'off');
+  $('#grid-btn').innerHTML = icon('grid') + (gridLabel ? `<span class="sub">${gridLabel}</span>` : '');
+  $('#grid-btn').classList.toggle('on', S.grid !== 'off');
+  $('#flash-btn').innerHTML = icon(S.flash === 'off' ? 'boltOff' : 'bolt') + (S.flash === 'auto' ? '<span class="sub">A</span>' : '');
+  $('#flash-btn').classList.toggle('on', S.flash !== 'off');
+  $('#flash-btn').setAttribute('aria-label', `Flash ${S.flash}`);
+  $('#tray-btn').innerHTML = icon(S.tray ? 'chevD' : 'chevU');
+  $('#tray-btn').setAttribute('aria-expanded', String(S.tray));
+  $('#tray-btn').classList.toggle('on', S.tray);
+  $('#chips').hidden = !S.tray;
   $('#c-timer').innerHTML = icon('timer') + (S.timer ? `<span class="sub">${S.timer}s</span>` : '');
   $('#c-timer').classList.toggle('on', !!S.timer);
   $('#c-burst').innerHTML = icon('burst');
   $('#c-burst').classList.toggle('on', S.burst);
-  $('#c-auto').innerHTML = icon('bolt') + '<span class="sub">A</span>';
+  $('#c-auto').innerHTML = icon('auto') + '<span class="sub">A</span>';
   $('#c-auto').classList.toggle('on', S.autoCap);
   $('#c-auto').classList.toggle('off', !guideOn());
   $('#c-ev').innerHTML = icon('sun') + (Math.abs(curEv()) >= 0.05 ? `<span class="sub">${curEv() > 0 ? '+' : ''}${curEv().toFixed(1)}</span>` : '');
@@ -320,8 +389,18 @@ function syncChips() {
   sh.setAttribute('aria-label', S.mode === 'night' ? 'Take night photo' : S.burst ? 'Take burst — hold for more' : S.timer ? `Take photo in ${S.timer} seconds` : 'Take photo');
 }
 const cycle = (arr, v) => arr[(arr.indexOf(v) + 1) % arr.length];
-$('#c-ratio').onclick = () => { S.ratio = cycle(RATIO_KEYS, S.ratio); save('ratio'); syncChips(); layout(); framer.reset(); };
-$('#c-grid').onclick = () => { S.grid = cycle(GRIDS, S.grid); save('grid'); syncChips(); drawGrid(); toast(`Grid: ${S.grid === 'off' ? 'off' : S.grid === 'golden' ? 'golden ratio' : S.grid}`, 1200); };
+$('#c-ratio').onclick = () => {
+  S.ratio = cycle(RATIO_KEYS.filter(k => k !== '1:1'), S.ratio); save('ratio');
+  if (S.view === 'square') { S.view = 'photo'; save('view'); applyMode(modeFor('photo')); renderModes(); }
+  syncChips(); layout(); framer.reset();
+};
+$('#tray-btn').onclick = () => { S.tray = !S.tray; save('tray'); syncChips(); requestAnimationFrame(layout); };
+$('#flash-btn').onclick = () => {
+  S.flash = cycle(['off', 'auto', 'on'], S.flash); save('flash'); syncChips();
+  const rearOnly = S.flash !== 'off' && cam.facing !== 'user' && !cam.hasTorch;
+  toast(`Flash ${S.flash}${rearOnly ? ' · works on the front camera; this browser can’t fire the rear flash' : ''}`, rearOnly ? 2600 : 1200);
+};
+$('#grid-btn').onclick = () => { S.grid = cycle(GRIDS, S.grid); save('grid'); syncChips(); drawGrid(); toast(`Grid: ${S.grid === 'off' ? 'off' : S.grid === 'golden' ? 'golden ratio' : S.grid}`, 1200); };
 $('#c-timer').onclick = () => { S.timer = cycle(TIMERS, S.timer); save('timer'); syncChips(); toast(S.timer ? `Timer: ${S.timer}s` : 'Timer off', 1200); };
 $('#c-burst').onclick = () => { S.burst = !S.burst; save('burst'); syncChips(); toast(S.burst ? 'Burst on — tap for 5, hold for more. Lens picks the best.' : 'Burst off', 1800); };
 $('#c-auto').onclick = () => {
@@ -359,8 +438,8 @@ function renderPosePicker() {
 
 // ============================================================ zoom
 function zoomLevels() {
-  if (cam.facing === 'user') return [1, 2];
-  return cam.minZoom < 1 ? [0.5, 1, 2, 3] : [1, 2, 3];
+  if (cam.facing === 'user') return [1];
+  return cam.minZoom < 1 ? [0.5, 1, 2] : [1, 2];
 }
 const fmtZ = z => (z < 1 ? '.' + Math.round(z * 10) : Number.isInteger(+z.toFixed(1)) ? String(Math.round(z)) : z.toFixed(1));
 function renderZoomPills() {
@@ -374,6 +453,7 @@ function renderZoomPills() {
     b.textContent = on ? `${fmtZ(cam.zoom)}×` : fmtZ(L);
     b.setAttribute('aria-label', `Zoom ${L}×`);
     b.onclick = async () => {
+      if (zoomDragged) return;
       const a = viewState();
       await cam.setZoom(L); snapBase = null;
       const v = viewState();
@@ -383,6 +463,38 @@ function renderZoomPills() {
     return b;
   }));
 }
+
+// drag sideways across the pills for fine zoom (like the Camera app's dial)
+let zDrag = null, zoomDragged = false;
+const zp = $('#zoom-pills');
+zp.addEventListener('pointerdown', e => { zDrag = { x: e.clientX, z: cam.zoom, moved: false, before: viewState() }; zoomDragged = false; });
+zp.addEventListener('pointermove', e => {
+  if (!zDrag) return;
+  const dx = e.clientX - zDrag.x;
+  if (!zDrag.moved) {
+    if (Math.abs(dx) < 8) return;
+    zDrag.moved = zoomDragged = true;
+    zp.setPointerCapture(e.pointerId);
+    zp.classList.add('dragging');
+  }
+  const z = clamp(zDrag.z * Math.pow(2, dx / 110), cam.lens === 'ultra' ? 0.5 : 1, cam.maxZoom);
+  changeView(() => { cam.setZoom(z, { live: true, keepPan: true }); [cam.panX, cam.panY] = clampPan(cam.digital, cam.panX, cam.panY); });
+  applyVideoTransform(); renderZoomPills();
+});
+const endZoomDrag = async () => {
+  const d = zDrag;
+  zDrag = null;
+  zp.classList.remove('dragging');
+  if (!d?.moved) return;
+  await cam.setZoom(cam.zoom, { keepPan: true });
+  [cam.panX, cam.panY] = clampPan(cam.digital, cam.panX, cam.panY);
+  framer.remap(box => remapBox(box, d.before, viewState())); result = null; lastSend = 0;
+  if (!snapBase) { S.zoom = cam.zoom; save('zoom'); }
+  renderZoomPills(); applyVideoTransform(); syncFrameTools();
+  setTimeout(() => (zoomDragged = false), 0);
+};
+zp.addEventListener('pointerup', endZoomDrag);
+zp.addEventListener('pointercancel', endZoomDrag);
 
 // ============================================================ exposure + white balance
 const curEv = () => (cam.hasHwExposure ? hwEv : softEv);
@@ -429,7 +541,7 @@ function boxRect(pad = 0) {
 }
 const inRect = (r, p) => !!r && p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
 stage.addEventListener('pointerdown', e => {
-  if (e.target.closest('button')) return;
+  if (e.target.closest('button, #zoom-pills')) return;
   stage.setPointerCapture(e.pointerId);
   pts.set(e.pointerId, local(e));
   if (pts.size === 2) {
@@ -445,7 +557,7 @@ stage.addEventListener('pointerdown', e => {
     const p = local(e);
     tap = { ...p, t: performance.now() };
     swipe = { ...p, t: performance.now() };
-    if (!$('#focus-ring').hidden) evDrag = { y: p.y, ev: curEv() };
+    if (!$('#focus-ring').hidden) evDrag = { x: p.x, y: p.y, ev: curEv() };
   }
 });
 stage.addEventListener('pointermove', e => {
@@ -468,7 +580,7 @@ stage.addEventListener('pointermove', e => {
     return;
   }
   if (tap && Math.hypot(p.x - tap.x, p.y - tap.y) > 10) tap = null;
-  if (evDrag && Math.abs(p.y - evDrag.y) > 6 && Math.abs(p.y - evDrag.y) > Math.abs(p.x - swipe.x)) {
+  if (evDrag && Math.abs(p.y - evDrag.y) > 6 && Math.abs(p.y - evDrag.y) > Math.abs(p.x - evDrag.x)) {
     clearTimeout(ringTimer);
     swipe = null;
     setEv(evDrag.ev - (p.y - evDrag.y) / 120, false);
@@ -532,6 +644,7 @@ function syncFrameTools() {
   ftKey = key;
   $('#frame-tools').hidden = !framingOn();
   g.classList.toggle('on', on);
+  g.classList.toggle('dim', !framingOn());
   g.innerHTML = icon(on ? 'guide' : 'guideOff');
   g.setAttribute('aria-pressed', String(on));
   g.setAttribute('aria-label', on ? 'Hide framing guide' : 'Show framing guide');
@@ -541,6 +654,7 @@ function syncFrameTools() {
   sn.setAttribute('aria-label', undo ? 'Back to your framing' : 'Snap to frame');
 }
 $('#guide-btn').onclick = () => {
+  if (!framingOn()) { toast('The framing guide isn’t used in Night', 1600); return; }
   S.guide = !S.guide; save('guide');
   if (S.guide) { lastSend = 0; initVision(); }
   hintKey = '-'; syncFrameTools(); syncChips();
@@ -921,10 +1035,27 @@ function feedback() {
   if (S.sound) shutterSound();
 }
 
+// Flash: torch on the rear camera where the browser allows it, a white screen on the front.
+async function withFlash(run) {
+  const want = S.flash === 'on' || (S.flash === 'auto' && lastLuma < 40);
+  if (!want) return run();
+  if (cam.facing === 'user') {
+    const f = $('#screen-flash');
+    f.classList.add('on');
+    await sleep(280);
+    try { return await run(); } finally { f.classList.remove('on'); }
+  }
+  if (cam.hasTorch && (await cam.setTorch(true))) {
+    await sleep(350);
+    try { return await run(); } finally { cam.setTorch(false); }
+  }
+  return run();
+}
+
 async function shoot() {
   if (shooting) return;
   shooting = true;
-  try { if (S.mode === 'night') await captureNightShot(); else await captureOne(); }
+  try { await withFlash(() => (S.mode === 'night' ? captureNightShot() : captureOne())); }
   finally { shooting = false; }
 }
 
@@ -1099,7 +1230,7 @@ function openSettings() {
       if ((k === 'hist' || k === 'zebra') && S[k]) initVision();
     }));
     $('[data-close]', s).onclick = () => close();
-    if (!(navigator.standalone === true || matchMedia('(display-mode: standalone)').matches)) {
+    if (!isStandalone()) {
       $('[data-inst]', s).hidden = false;
       $('[data-inst-btn]', s).onclick = () => import('./install.js').then(m => m.showInstall({ force: true }));
     }

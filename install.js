@@ -3,7 +3,7 @@
 // browser tab, never once Lens runs from the Home Screen.
 import { $, openSheet, fmtBytes } from './util.js';
 
-export const isStandalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+export const isStandalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches;
 const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 // WhatsApp/Instagram/etc. open links in their own web view, which can't install apps.
 const inAppBrowser = isIOS && !/Safari\//.test(navigator.userAgent);

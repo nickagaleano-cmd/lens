@@ -5,7 +5,7 @@
 import { fmtBytes } from './util.js';
 
 const KEY = 'lens:readyOffline';
-const isStandalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+const isStandalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches;
 const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const inAppBrowser = isIOS && !/Safari\//.test(navigator.userAgent);
 const SHARE = '<svg class="i inline" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v11M8 7.5l4-4 4 4"/><path d="M8.5 11H6.5v9.5h11V11h-2"/></svg>';
@@ -13,7 +13,8 @@ const SHARE = '<svg class="i inline" viewBox="0 0 24 24" aria-hidden="true"><pat
 export function firstLaunch() {
   let seen = null;
   try { seen = localStorage.getItem(KEY); } catch { /* private mode */ }
-  if (seen || location.protocol === 'file:') return;
+  // the Home Screen app goes straight to the camera (a 2 s toast says when it's offline-ready)
+  if (seen || isStandalone() || location.protocol === 'file:') return;
 
   const el = document.createElement('div');
   el.id = 'first-launch';

@@ -21,7 +21,7 @@
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body {
-  margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  margin: 0; height: 100%; position: fixed; inset: 0; width: 100%; touch-action: manipulation; background: var(--bg); color: var(--text);
   font: 15px/1.35 var(--font); overflow: hidden; overscroll-behavior: none;
   -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
   -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
@@ -354,10 +354,6 @@ input[type=range]::-moz-range-thumb { width: 26px; height: 26px; border-radius: 
 }
 
 /* ---------- v2: camera extras ---------- */
-#modes { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; padding: 2px 40%; scroll-snap-type: x mandatory; }
-#modes::-webkit-scrollbar { display: none; }
-#modes button { flex: none; height: 30px; padding: 0 10px; font-size: 12.5px; font-weight: 700; letter-spacing: .4px; text-transform: uppercase; color: var(--muted); scroll-snap-align: center; transition: color .2s; }
-#modes button.on { color: var(--accent); }
 #ev-row { display: flex; align-items: center; gap: 10px; padding: 0 8px 4px; }
 #ev-row input { height: 36px; }
 #ev-note { font-size: 11px; color: var(--muted); width: 62px; line-height: 1.1; }
@@ -483,3 +479,54 @@ svg.i.inline { display: inline-block; width: 18px; height: 18px; vertical-align:
 #first-launch ol { margin: 18px 0 0; padding-left: 22px; text-align: left; line-height: 1.5; }
 #first-launch .fl-btns { display: flex; flex-direction: column; gap: 10px; width: 100%; margin-top: 24px; }
 #first-launch .fl-btns .btn { width: 100%; }
+
+/* ---------- native-camera feel ---------- */
+img, svg, video, canvas { -webkit-user-drag: none; }
+#topbar {
+  position: absolute; left: 0; right: 0; top: 0; z-index: 5; height: calc(var(--safe-t) + 44px);
+  padding: var(--safe-t) calc(var(--safe-r) + 10px) 0 calc(var(--safe-l) + 10px);
+  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+  background: linear-gradient(#000 60%, rgba(0, 0, 0, 0));
+}
+#topbar .grp { justify-self: end; display: flex; gap: 2px; }
+#flash-btn { justify-self: start; }
+.top-btn { position: relative; width: 40px; height: 40px; border-radius: 20px; display: grid; place-items: center; color: #fff; transition: color .2s, opacity .2s; }
+.top-btn svg.i { width: 22px; height: 22px; }
+.top-btn.on { color: var(--accent); }
+.top-btn.dim { opacity: .35; }
+.top-btn .sub { position: absolute; right: 3px; bottom: 5px; font-size: 9px; font-weight: 800; }
+#tray-btn { width: 30px; height: 26px; border-radius: 13px; background: rgba(255, 255, 255, .14); }
+#tray-btn svg.i { width: 18px; height: 18px; }
+#tray-btn.on { background: rgba(255, 207, 51, .2); }
+
+#controls { background: #000; padding-top: 4px; }
+#chips { animation: tray .25s var(--ease); }
+@keyframes tray { from { opacity: 0; transform: translateY(8px); } }
+
+/* mode wheel: the active label sits centred and yellow; swipe or tap to turn it */
+#modes { position: relative; overflow: hidden; height: 34px; touch-action: pan-y; -webkit-mask-image: linear-gradient(90deg, transparent, #000 22%, #000 78%, transparent); mask-image: linear-gradient(90deg, transparent, #000 22%, #000 78%, transparent); }
+#modes .track { position: absolute; top: 0; left: 0; display: flex; gap: 6px; white-space: nowrap; transition: transform .35s var(--ease); }
+#modes button { height: 34px; padding: 0 11px; font-size: 13px; font-weight: 700; letter-spacing: .9px; text-transform: uppercase; color: rgba(255, 255, 255, .62); transition: color .25s; }
+#modes button.on { color: var(--accent); }
+#scene-row { display: flex; gap: 6px; padding: 0 6px 6px; overflow-x: auto; scrollbar-width: none; touch-action: pan-x; }
+#scene-row::-webkit-scrollbar { display: none; }
+#scene-row > :first-child { margin-left: auto; } #scene-row > :last-child { margin-right: auto; }
+#scene-row button { flex: none; }
+#scene-row button { height: 28px; padding: 0 11px; border-radius: 14px; font-size: 12px; font-weight: 600; background: rgba(255, 255, 255, .1); color: rgba(255, 255, 255, .8); transition: background .2s, color .2s; }
+#scene-row button.on { background: rgba(255, 207, 51, .18); color: var(--accent); }
+
+/* zoom pills: tap a lens, drag sideways for fine zoom */
+#zoom-pills { touch-action: none; transition: padding .2s var(--ease), background .2s; }
+#zoom-pills.dragging { padding: 4px 14px; background: rgba(0, 0, 0, .55); }
+#zoom-pills.dragging button.on { transform: scale(1.25); }
+
+/* tap-to-focus: square ring with a sun you drag up/down for exposure */
+#focus-ring { border-radius: 2px; width: 80px; height: 80px; margin: -40px 0 0 -40px; }
+
+/* front-camera "flash": the screen lights up white */
+#screen-flash { position: absolute; inset: 0; z-index: 6; background: #fff; opacity: 0; pointer-events: none; transition: opacity .12s; }
+#screen-flash.on { opacity: 1; }
+
+/* quick visual pulse standing in for haptics */
+#camera button.pulse { animation: pulse .3s ease-out; }
+@keyframes pulse { from { box-shadow: 0 0 0 0 rgba(255, 255, 255, .4); } to { box-shadow: 0 0 0 12px rgba(255, 255, 255, 0); } }
