@@ -1344,6 +1344,6 @@ startCamera();
 requestAnimationFrame(tick);
 onVisionStatus(st => { if (st === 'failed') toast('Smart framing unavailable — grids and capture still work', 3000); });
 // Test hook, only with ?demo=… (the fake camera used for automated checks).
-if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get aesPick() { return aesPick; }, get camRunning() { return camRunning; }, get heals() { return heals; }, get camStartedAt() { return camStartedAt; }, get vfFrames() { return vfFrames; }, get result() { return result; } };
+if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get aesPick() { return aesPick; }, get camRunning() { return camRunning; }, get heals() { return heals; }, get camStartedAt() { return camStartedAt; }, get vfFrames() { return vfFrames; }, get editor() { return editor; }, get result() { return result; } };
 // Prefetch the heavier modules once the camera is up (instant later, cached for offline).
 setTimeout(() => { lib(); import('./editor.js'); renderMod(); }, 2500);

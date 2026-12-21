@@ -1,21 +1,23 @@
 // Non-destructive editor. The full-resolution original is the GPU texture
 // (mipmapped), the preview is rendered at screen resolution, and the stored
 // result is only the settings object — re-editable forever.
-import { $, $$, clamp, icon, toast, makeCanvas, freeCanvas, confirmSheet, askText, openSheet, canvasToBlob, onTaps, esc, dimsOf } from './util.js';
+import { $, $$, clamp, icon, toast, uid, makeCanvas, freeCanvas, confirmSheet, askText, openSheet, canvasToBlob, onTaps, esc, dimsOf } from './util.js';
 import { Renderer, withShared, outputSize, geoInfo, normalizeEdits, LOOK_KEYS, HSL_COLORS, MASK_ADJ, DEFAULT_EDITS } from './gl.js';
 import { compose } from './borders.js';
-import { PRESETS, LIGHT, COLOR, SPLIT, GRADE_WHEELS, DETAIL, PORTRAIT, BORDERS, loadCustomPresets, saveCustomPreset, deleteCustomPreset, applyLook, presetName } from './presets.js';
+import { PRESETS, LIGHT, COLOR, SPLIT, GRADE_WHEELS, DETAIL, EFFECTS, SECTION_KEYS, PORTRAIT, BORDERS, loadCustomPresets, saveCustomPreset, deleteCustomPreset, applyLook, presetName } from './presets.js';
 import { analyzeStill, segmentPerson } from './vision.js';
-import { seedFor, loadMask } from './render.js';
+import { seedFor, loadMask, makeDerived } from './render.js';
 import { CurveEditor } from './curves.js';
 import { MaskOverlay, newMask } from './masks.js';
-import { putMask, kvGet, kvSet } from './db.js';
+import { putMask, kvGet, kvSet, addPhoto, savePhoto, getOriginal, getMask, pack } from './db.js';
+import { selectSubject, selectSky } from './aimask.js';
 import { autoLook } from './enhance.js';
 import { FULL as FULL_CROP, geoKeyOf, sameCrop, isFull, smartValid, pickFrame } from './frames.js';
 
 const FULL = Object.freeze({ x: 0, y: 0, w: 1, h: 1 });
 const RATIOS = [['free', 'Free', null], ['orig', 'Original', 'orig'], ['1:1', '1:1', 1], ['4:5', '4:5', 4 / 5], ['3:4', '3:4', 3 / 4], ['9:16', '9:16', 9 / 16], ['16:9', '16:9', 16 / 9]];
-const TABS = [['presets', 'Presets'], ['light', 'Light'], ['color', 'Color'], ['hsl', 'HSL'], ['grade', 'Grading'], ['curves', 'Curves'], ['detail', 'Detail'], ['masks', 'Masks'], ['portrait', 'Portrait'], ['crop', 'Crop'], ['border', 'Border']];
+const TABS = [['presets', 'Filters'], ['light', 'Light'], ['color', 'Color'], ['grade', 'Grading'], ['masks', 'Masks'], ['detail', 'Detail'], ['effects', 'Effects'], ['portrait', 'Portrait'], ['crop', 'Crop'], ['border', 'Border']];
+const SECTION_NAME = Object.fromEntries(TABS);
 const ADJ_LABEL = { exposure: 'Exposure', contrast: 'Contrast', saturation: 'Saturation', warmth: 'Warmth', clarity: 'Clarity', tint: 'Tint', highlights: 'Highlights', shadows: 'Shadows' };
 const getP = (o, k) => k.split('.').reduce((a, p) => a?.[p], o);
 const setP = (o, k, v) => { const ps = k.split('.'), last = ps.pop(); ps.reduce((a, p) => a[p], o)[last] = v; };
@@ -33,6 +35,7 @@ export class Editor {
     this.raf = 0;
     this.comparing = false; this.showMask = false;
     this.sel = {};
+    this.sub = { light: 'adjust', color: 'adjust' };
     this.maskIdx = -1;
     $('#ed-tablist').replaceChildren(...TABS.map(([id, name]) => {
       const b = document.createElement('button');
@@ -88,7 +91,6 @@ export class Editor {
     if (s === this.hist[this.hi].s) return;
     this.hist = this.hist.slice(0, this.hi + 1);
     this.hist.push({ s, label }); this.hi++;
-    if (this.hist.length > 120) { this.hist.shift(); this.hi--; }
     this._syncHistoryButtons();
   }
   undo() { if (this.hi > 0) { this.hi--; this._restore(); } }
@@ -148,7 +150,10 @@ export class Editor {
         this._makePresetThumbs();
         toast(`Saved “${name}”`);
       });
-      item('undo', 'Reset all edits', () => { const geo = this.e.geo; this.e = normalizeEdits({ geo }); this.commit('Reset all'); this.setTab(this.tab); });
+      item('history', 'Snapshots…', () => this.snapshotsPanel());
+      item('plus', 'Save as a copy', () => this.saveCopy());
+      item('undo', 'Reset all edits (keep crop)', () => { const geo = this.e.geo; this.e = normalizeEdits({ geo }); this.commit('Reset all'); this.setTab(this.tab); });
+      item('close', 'Revert to original', () => this.revertToOriginal());
     });
   }
 
@@ -200,10 +205,101 @@ export class Editor {
     this.cropEl.hidden = tab !== 'crop';
     this.tool.replaceChildren();
     this.tool.className = 'tool-' + tab;
-    ({ presets: () => this._presetsUI(), light: () => this._sliders('light', LIGHT), color: () => this._sliders('color', COLOR), grade: () => this._gradeUI(),
-      hsl: () => this._hslUI(), curves: () => this._curvesUI(), detail: () => this._sliders('detail', DETAIL), masks: () => this._masksUI(),
+    if (SECTION_KEYS[tab]) this._sectionBar(tab);
+    ({ presets: () => this._presetsUI(),
+      light: () => (this.sub.light === 'curves' ? this._curvesUI() : this._sliders('light', LIGHT)),
+      color: () => (this.sub.color === 'hsl' ? this._hslUI() : this._sliders('color', COLOR)),
+      grade: () => this._gradeUI(), detail: () => this._sliders('detail', DETAIL), effects: () => this._sliders('effects', EFFECTS), masks: () => this._masksUI(),
       portrait: () => this._portraitUI(), crop: () => this._cropUI(), border: () => this._borderUI() })[tab]();
     this.draw();
+  }
+
+  // Top row of a section: sub-tool switch (Light › Curves, Color › HSL) and "Reset <section>".
+  _sectionBar(tab) {
+    const bar = document.createElement('div');
+    bar.className = 'section-bar';
+    const subs = { light: [['adjust', 'Adjust'], ['curves', 'Curves']], color: [['adjust', 'Adjust'], ['hsl', 'HSL mixer']] }[tab];
+    if (subs) for (const [id, label] of subs) {
+      const b = document.createElement('button');
+      b.className = 'seg' + (this.sub[tab] === id ? ' on' : '');
+      b.textContent = label;
+      b.onclick = () => { this.sub[tab] = id; this.setTab(tab); };
+      bar.append(b);
+    }
+    const keys = SECTION_KEYS[tab], dirty = keys.some(k => JSON.stringify(this.e[k]) !== JSON.stringify(DEFAULT_EDITS[k]));
+    const r = document.createElement('button');
+    r.className = 'reset-sec'; r.disabled = !dirty;
+    r.textContent = `Reset ${SECTION_NAME[tab].toLowerCase()}`;
+    r.onclick = () => this.resetSection(tab);
+    bar.append(r);
+    this.tool.append(bar);
+  }
+  async resetSection(tab) {
+    for (const k of SECTION_KEYS[tab]) this.e[k] = structuredClone(DEFAULT_EDITS[k]);
+    if (tab === 'presets') await this.renderer.setLut(null).catch(() => {});
+    if (tab === 'masks') this.maskIdx = -1;
+    this.commit(`Reset ${SECTION_NAME[tab].toLowerCase()}`);
+    this.setTab(tab);
+  }
+  async revertToOriginal() {
+    this.e = normalizeEdits(null);
+    this.smart = this.smart ? { ...this.smart, applied: false } : null;
+    this.maskIdx = -1;
+    await this.renderer.setLut(null).catch(() => {});
+    this.commit('Revert to original');
+    this.setTab(this.tab === 'crop' ? 'presets' : this.tab);
+    toast('Back to the original — undo brings your edits back');
+  }
+
+  // Named versions of this photo's edit, saved on the photo itself.
+  snapshotsPanel() {
+    openSheet((s, close) => {
+      const list = this.rec.snapshots || [];
+      s.innerHTML = `<h2>Snapshots</h2><p>Save this version of the edit, then switch between versions any time. Switching is a normal step — undo works.</p>
+        <div class="menu" data-list></div><div class="btns"><button class="btn primary" data-save>Save current as snapshot</button></div>`;
+      const box = $('[data-list]', s);
+      if (!list.length) box.innerHTML = '<p class="tool-note">No snapshots yet.</p>';
+      list.forEach(sn => {
+        const row = document.createElement('div');
+        row.className = 'menu-row snap-row';
+        row.innerHTML = `<button class="snap-open">${icon('history')}<span>${esc(sn.name)}<small>${new Date(sn.at).toLocaleString()}</small></span></button><button class="icon danger" aria-label="Delete snapshot">${icon('trash')}</button>`;
+        $('.snap-open', row).onclick = async () => {
+          close();
+          this.e = normalizeEdits(sn.edits);
+          await this.renderer.setLut(this.e.preset).catch(() => {});
+          this.maskIdx = this.e.masks.length ? 0 : -1;
+          this.commit(`Snapshot “${sn.name}”`);
+          this.setTab(this.tab);
+        };
+        $('.danger', row).onclick = async () => {
+          this.rec.snapshots = list.filter(x => x !== sn);
+          await savePhoto(this.rec);
+          close(); this.snapshotsPanel();
+        };
+        box.append(row);
+      });
+      $('[data-save]', s).onclick = async () => {
+        close();
+        const name = await askText('Name this snapshot', { placeholder: `Version ${list.length + 1}` });
+        if (name === null || name === undefined) return;
+        this.rec.snapshots = [...list, { id: uid(), name: name || `Version ${list.length + 1}`, at: Date.now(), edits: structuredClone(this.e) }];
+        await savePhoto(this.rec);
+        toast(`Snapshot “${name || `Version ${list.length + 1}`}” saved`);
+      };
+    });
+  }
+
+  // A second photo with the current edit; the original photo is untouched.
+  async saveCopy() {
+    toast('Saving a copy…', 8000);
+    const rec = this.rec;
+    const copy = { ...structuredClone(rec), id: uid(), created: Date.now(), edits: structuredClone(this.e),
+      smart: this.smartOut(), snapshots: [], fav: false, albums: [], editedAt: Date.now() };
+    const [original, mask] = await Promise.all([getOriginal(rec.id), getMask(rec.id).catch(() => null)]);
+    const { preview, thumb } = await makeDerived(copy, this.src);
+    copy.thumb = await pack(thumb);
+    await addPhoto(copy, original, preview, mask);
+    toast('Copy saved to your library — this photo is unchanged', 2500);
   }
 
   // One row of value chips + a slider for the selected one.
@@ -248,6 +344,14 @@ export class Editor {
     input.onchange = () => this.commit(`${prefix}${label} ${fmt(input.value)}`);
     const reset = () => { set(dflt()); input.value = get(); out.textContent = fmt(get()); onInput?.(); this.commit(`${prefix}${label} reset`); this.draw(); };
     onTaps(out, { double: reset });
+    // double-tap the slider itself to reset it (a drag in between doesn't count)
+    let lastUp = 0, moved = false;
+    input.addEventListener('pointerdown', () => { moved = false; });
+    input.addEventListener('input', () => { moved = true; });
+    input.addEventListener('pointerup', () => {
+      const t = performance.now();
+      if (!moved && t - lastUp < 320) { lastUp = 0; reset(); } else lastUp = moved ? 0 : t;
+    });
     // tap the slider's name to reset it
     lab.setAttribute('role', 'button'); lab.title = 'Tap to reset';
     lab.onclick = reset;
@@ -357,7 +461,7 @@ export class Editor {
       b.className = 'hsl-dot' + (j === i ? ' on' : '') + (this.e.hsl[j].some(Boolean) ? ' set' : '');
       b.style.setProperty('--c', c.css);
       b.setAttribute('aria-label', c.name);
-      b.onclick = () => { this.sel.hslColor = j; this.setTab('hsl'); };
+      b.onclick = () => { this.sel.hslColor = j; this.setTab('color'); };
       dots.append(b);
     });
     const name = HSL_COLORS[i].name;
@@ -387,16 +491,38 @@ export class Editor {
     this.e.masks.forEach((m, j) => {
       const b = document.createElement('button');
       b.className = 'opt' + (j === this.maskIdx ? ' on' : '');
-      b.textContent = `${j + 1} · ${m.type[0].toUpperCase()}${m.type.slice(1)}`;
+      const kind = m.type === 'ai' ? (m.ai?.kind === 'sky' ? 'Sky' : 'Subject') : `${m.type[0].toUpperCase()}${m.type.slice(1)}`;
+      b.textContent = `${j + 1} · ${kind}`;
       b.onclick = () => { this.maskIdx = j; this.setTab('masks'); };
       top.append(b);
     });
+    // AI selections, computed on the phone
+    const ai = (kind, ic, label) => {
+      const b = document.createElement('button');
+      b.className = 'opt'; b.innerHTML = `${icon(ic)}<span>${label}</span>`;
+      b.disabled = this.e.masks.length >= 4;
+      b.onclick = async () => {
+        toast(kind === 'sky' ? 'Finding the sky…' : 'Finding the subject…', 8000);
+        const grid = await Promise.resolve().then(() => (kind === 'sky' ? selectSky(this.small, this.small.width, this.small.height) : selectSubject(this.small, this.small.width, this.small.height))).catch(() => null);
+        if (!grid) { toast(kind === 'sky' ? 'No sky found in this photo' : 'No clear subject found — try Brush'); return; }
+        const m = newMask('ai');
+        m.ai = { kind, ...grid };
+        if (kind === 'sky') Object.assign(m.adj, { exposure: -20, saturation: 15 }); else Object.assign(m.adj, { exposure: 15 });
+        this.e.masks.push(m); this.maskIdx = this.e.masks.length - 1;
+        this.commit(kind === 'sky' ? 'Select sky' : 'Select subject');
+        this.showMask = true; this.setTab('masks');
+        toast(kind === 'sky' ? 'Sky selected — adjust it with the sliders' : 'Subject selected — adjust it with the sliders', 2200);
+        setTimeout(() => { this.showMask = false; if (this.tab === 'masks') this.setTab('masks'); }, 1500);
+      };
+      top.append(b);
+    };
+    ai('subject', 'person', 'Subject'); ai('sky', 'sun', 'Sky');
     add('brush', 'brush', 'Brush'); add('radial', 'radial', 'Radial'); add('linear', 'linear', 'Linear');
     this.tool.append(top);
     const m = this.e.masks[this.maskIdx];
     if (!m) {
       const p = document.createElement('p'); p.className = 'tool-note';
-      p.textContent = 'Add a mask to adjust part of the photo: brush to paint, radial for a spot, linear for skies and gradients (up to 4).';
+      p.textContent = 'Adjust part of the photo: Subject and Sky are found automatically on your phone; Brush to paint, Radial for a spot, Linear for gradients (up to 4 masks).';
       this.tool.append(p);
       return;
     }

@@ -1,9 +1,9 @@
 // WebGL edit pipeline. Pre-pass (once per image): two blurred copies of the
-// source (local mean for clarity/dehaze/portrait blur). Main pass, per pixel:
-// geometry (crop/rotate/straighten/flip as one uv matrix) → noise reduction →
-// sharpen → portrait background blur → local masks → exposure/WB → dehaze →
-// tone → clarity → curves → HSL → saturation → split toning → LUT → fade →
-// vignette → grain. Identical shader for screen preview and full-res export.
+// source (local mean for clarity/dehaze/portrait blur). Main pass, per pixel,
+// in a fixed order: crop → light → color → grading → detail → effects → filter
+// (local masks feed their own adjustments into light/color/detail). Every tool
+// adds to the others; none replaces another. Identical shader for screen
+// preview and full-res export.
 import { makeCanvas, clamp } from './util.js';
 
 const IDENT = [[0, 0], [1, 1]];
@@ -23,7 +23,7 @@ export const DEFAULT_EDITS = Object.freeze({
   curves: { m: IDENT, r: IDENT, g: IDENT, b: IDENT },
   hsl: HSL_COLORS.map(() => [0, 0, 0]),
   // colour grading: shadow / midtone / highlight wheels (hue°, strength), balance, blending
-  split: { sh: 215, shs: 0, mh: 30, mhs: 0, hi: 40, his: 0, bal: 0, blend: 50 },
+  split: { sh: 215, shs: 0, mh: 30, mhs: 0, hi: 40, his: 0, gh: 30, ghs: 0, bal: 0, blend: 50 },
   bokeh: 0, bgExp: 0,
   masks: [],
   geo: { rot: 0, flip: false, straighten: 0, crop: { x: 0, y: 0, w: 1, h: 1 } },
@@ -84,7 +84,7 @@ uniform float uAspect, uSeed;
 uniform float uExp, uCon, uHi, uSh, uTemp, uTint, uSat, uVib, uSharp, uGrain, uVig, uFade, uLutAmt;
 uniform float uClarity, uDehaze, uNR, uCurveOn, uHslOn, uBokeh, uBgExp, uSegOn, uShowMask;
 uniform float uBri, uWhi, uBlk, uTex, uSplitBlend;
-uniform vec3 uSplitMid;
+uniform vec3 uSplitMid, uSplitGlobal;
 uniform vec3 uHsl[8];
 uniform vec3 uSplitSh, uSplitHi;
 uniform float uSplitBal;
@@ -130,39 +130,44 @@ vec3 hsl2rgb(vec3 h) {
 }
 
 void main() {
-  vec2 uv = (uM * vec3(vUv, 1.0)).xy;
+  vec2 uv = (uM * vec3(vUv, 1.0)).xy;   // 0 · CROP / rotate / straighten / flip (one uv matrix)
   vec3 raw = texture2D(uImg, uv).rgb, c = raw;
-  if (uNR > 0.0) {
-    float sg = 0.015 + uNR * 0.09; vec3 sum = c; float ws = 1.0;
-    for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++) {
-      if (i == 0 && j == 0) continue;
-      vec3 s = texture2D(uImg, uv + vec2(float(i), float(j)) * uTap).rgb, d = s - c;
-      float w = exp(-dot(d, d) / (2.0 * sg * sg));
-      sum += s * w; ws += w;
-    }
-    c = sum / ws;
-  }
-  if (uSharp > 0.0) {
-    vec3 n = texture2D(uImg, uv + vec2(uTap.x, 0.0)).rgb + texture2D(uImg, uv - vec2(uTap.x, 0.0)).rgb
-           + texture2D(uImg, uv + vec2(0.0, uTap.y)).rgb + texture2D(uImg, uv - vec2(0.0, uTap.y)).rgb;
-    c = clamp(c + (c - n * 0.25) * uSharp * 2.0, 0.0, 1.0);
-  }
-  if (uTex != 0.0) {
-    // texture = fine detail two pixels out; negative smooths it (skin), positive crisps it
-    vec2 t2 = uTap * 2.0;
-    vec3 n2 = (texture2D(uImg, uv + vec2(t2.x, 0.0)).rgb + texture2D(uImg, uv - vec2(t2.x, 0.0)).rgb
-             + texture2D(uImg, uv + vec2(0.0, t2.y)).rgb + texture2D(uImg, uv - vec2(0.0, t2.y)).rgb) * 0.25;
-    c = uTex > 0.0 ? clamp(c + (luma(c) - luma(n2)) * uTex * 1.4, 0.0, 1.0) : mix(c, n2, -uTex * 0.7);
-  }
   vec4 bA = texture2D(uBlurA, uv), bB = texture2D(uBlurB, uv);
-  float detail = luma(raw) - luma(bA.rgb);
+  // Portrait background blur replaces source pixels, so it comes first.
+  float subj = 1.0;
   if (uSegOn > 0.5) {
     float m = smoothstep(0.3, 0.7, texture2D(uSeg, uv).r);
     vec3 bg = uBokeh < 0.5 ? mix(c, bA.rgb, uBokeh * 2.0) : mix(bA.rgb, bB.rgb, uBokeh * 2.0 - 1.0);
     c = mix(bg * exp2(uBgExp), c, m);
-    detail *= m;
+    subj = m;
   }
-  // local masks → weights
+  // Detail signals are measured on the source here and applied in the DETAIL
+  // stage below, so every tool keeps its place in the order.
+  float detail = (luma(raw) - luma(bA.rgb)) * subj;
+  vec3 dNR = vec3(0.0), dSmooth = vec3(0.0);
+  float dSharp = 0.0, dTex = 0.0;
+  if (uNR > 0.0) {
+    float sg = 0.015 + uNR * 0.09; vec3 sum = raw; float ws = 1.0;
+    for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++) {
+      if (i == 0 && j == 0) continue;
+      vec3 s = texture2D(uImg, uv + vec2(float(i), float(j)) * uTap).rgb, d = s - raw;
+      float w = exp(-dot(d, d) / (2.0 * sg * sg));
+      sum += s * w; ws += w;
+    }
+    dNR = sum / ws - raw;
+  }
+  if (uSharp > 0.0) {
+    vec3 n = texture2D(uImg, uv + vec2(uTap.x, 0.0)).rgb + texture2D(uImg, uv - vec2(uTap.x, 0.0)).rgb
+           + texture2D(uImg, uv + vec2(0.0, uTap.y)).rgb + texture2D(uImg, uv - vec2(0.0, uTap.y)).rgb;
+    dSharp = luma(raw) - luma(n * 0.25);
+  }
+  if (uTex != 0.0) {
+    vec2 t2 = uTap * 2.0;
+    vec3 n2 = (texture2D(uImg, uv + vec2(t2.x, 0.0)).rgb + texture2D(uImg, uv - vec2(t2.x, 0.0)).rgb
+             + texture2D(uImg, uv + vec2(0.0, t2.y)).rgb + texture2D(uImg, uv - vec2(0.0, t2.y)).rgb) * 0.25;
+    if (uTex > 0.0) dTex = luma(raw) - luma(n2); else dSmooth = n2 - raw;
+  }
+  // local masks → weights (linear, radial, brush/AI bitmap)
   vec4 brush = texture2D(uBrush, uv), mw = vec4(0.0);
   for (int i = 0; i < 4; i++) {
     float t = uMaskType[i], w = 0.0;
@@ -184,14 +189,8 @@ void main() {
   vec4 lb = uMaskAdj2[0] * mw.x + uMaskAdj2[1] * mw.y + uMaskAdj2[2] * mw.z + uMaskAdj2[3] * mw.w;
   // la = exposure(stops), contrast, saturation, warmth; lb = clarity, tint, highlights, shadows
 
-  vec3 l = pow(max(c, 0.0), vec3(2.2)) * exp2(uExp + la.x);
-  float temp = uTemp + la.w, tint = uTint + lb.y;
-  l *= vec3(1.0 + temp * 0.18, 1.0 - tint * 0.12, 1.0 - temp * 0.18);
-  c = pow(max(l, 0.0), vec3(1.0 / 2.2));
-  if (uDehaze > 0.0) {
-    float t = 1.0 - uDehaze * 0.9 * bB.a;
-    c = clamp((c - 0.92 * (1.0 - t)) / max(t, 0.35), 0.0, 1.0);
-  } else if (uDehaze < 0.0) c = mix(c, vec3(0.78), -uDehaze * 0.35);
+  // 1 · LIGHT: exposure, highlights/shadows, contrast, whites/blacks, brightness, curves
+  c = pow(pow(max(c, 0.0), vec3(2.2)) * exp2(uExp + la.x), vec3(1.0 / 2.2));
   float y = luma(c);
   c += (uSh + lb.w) * 0.22 * (1.0 - smoothstep(0.0, 0.55, y)) + (uHi + lb.z) * 0.22 * smoothstep(0.45, 1.0, y);
   c = clamp((c - 0.5) * (1.0 + (uCon + la.y) * 0.55) + 0.5, 0.0, 1.0);
@@ -200,12 +199,16 @@ void main() {
     c = clamp((c - bp) / max(wp - bp, 0.25), 0.0, 1.0);
   }
   if (uBri != 0.0) c = pow(c, vec3(exp2(-uBri * 0.75)));
-  float cl = uClarity + lb.x;
-  if (cl != 0.0) { y = luma(c); c = clamp(c + detail * cl * 1.6 * (1.0 - abs(y - 0.5) * 1.6), 0.0, 1.0); }
   if (uCurveOn > 0.5) {
     vec3 q = c * 0.99609375 + 0.001953125;
     c = vec3(texture2D(uCurve, vec2(q.r, 0.5)).r, texture2D(uCurve, vec2(q.g, 0.5)).g, texture2D(uCurve, vec2(q.b, 0.5)).b);
   }
+
+  // 2 · COLOR: temperature/tint (in linear light), HSL mixer, saturation, vibrance
+  float temp = uTemp + la.w, tint = uTint + lb.y;
+  if (temp != 0.0 || tint != 0.0)
+    c = pow(pow(max(c, 0.0), vec3(2.2)) * vec3(1.0 + temp * 0.18, 1.0 - tint * 0.12, 1.0 - temp * 0.18), vec3(1.0 / 2.2));
+  c = clamp(c, 0.0, 1.0);
   if (uHslOn > 0.5) {
     vec3 hsl = rgb2hsl(c), adj = vec3(0.0);
     float h = hsl.x * 360.0;
@@ -226,12 +229,27 @@ void main() {
   c = mix(vec3(y), c, 1.0 + uSat + la.z);
   float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
   c = clamp(mix(vec3(y), c, 1.0 + uVib * (1.0 - sat)), 0.0, 1.0);
+
+  // 3 · COLOR GRADING: shadow / midtone / highlight wheels, global, balance, blending
   y = luma(c);
   float piv = 0.5 + uSplitBal * 0.25, bw = 0.15 + uSplitBlend * 0.5;
   float wS = 1.0 - smoothstep(piv - bw, piv + bw * 0.2, y), wH = smoothstep(piv - bw * 0.2, piv + bw, y);
   float wM = clamp(1.0 - abs(y - piv) / (bw + 0.05), 0.0, 1.0);
-  c = clamp(c + uSplitSh * wS + uSplitMid * wM + uSplitHi * wH, 0.0, 1.0);
-  if (uLutAmt > 0.0) c = mix(c, lut(c), uLutAmt);
+  c = clamp(c + uSplitSh * wS + uSplitMid * wM + uSplitHi * wH + uSplitGlobal, 0.0, 1.0);
+
+  // 4 · DETAIL: noise reduction, dehaze, clarity, texture, sharpen
+  c += dNR;
+  if (uDehaze > 0.0) {
+    float t = 1.0 - uDehaze * 0.9 * bB.a;
+    c = clamp((c - 0.92 * (1.0 - t)) / max(t, 0.35), 0.0, 1.0);
+  } else if (uDehaze < 0.0) c = mix(c, vec3(0.78), -uDehaze * 0.35);
+  float cl = uClarity + lb.x;
+  if (cl != 0.0) { y = luma(c); c += detail * cl * 1.6 * (1.0 - abs(y - 0.5) * 1.6); }
+  if (uTex > 0.0) c += dTex * uTex * 1.4; else if (uTex < 0.0) c += dSmooth * (-uTex * 0.7);
+  if (uSharp > 0.0) c += dSharp * uSharp * 2.0;
+  c = clamp(c, 0.0, 1.0);
+
+  // 5 · EFFECTS: fade, vignette, grain
   c = mix(c, c * 0.86 + 0.1, uFade);
   float m = max(uOut.x, uOut.y);
   c *= 1.0 - uVig * smoothstep(0.45, 1.35, length((vUv - 0.5) * uOut / m * 2.0)) * 0.75;
@@ -240,6 +258,10 @@ void main() {
     float g = vnoise(gp) + 0.5 * vnoise(gp * 2.03 + 17.0) - 0.75;
     c += g * uGrain * 0.22 * (1.0 - abs(luma(c) - 0.5) * 1.2);
   }
+
+  // 6 · FILTER: the preset look, last, at its strength
+  if (uLutAmt > 0.0) c = mix(c, lut(c), uLutAmt);
+
   if (uShowMask > -0.5) {
     float w = uShowMask < 0.5 ? mw.x : uShowMask < 1.5 ? mw.y : uShowMask < 2.5 ? mw.z : mw.w;
     c = mix(c, vec3(1.0, 0.25, 0.3), w * 0.5);
@@ -322,12 +344,28 @@ export function curvesData(cv) {
 // Brush strokes (source-uv points, radius in image-height units) rasterised
 // into one RGBA texture: channel i = coverage of mask i.
 export function rasterBrushes(masks, W, H, long = 512) {
-  if (!masks.some(m => m.type === 'brush' && m.strokes?.length)) return null;
+  if (!masks.some(m => (m.type === 'brush' && m.strokes?.length) || (m.type === 'ai' && m.ai?.d))) return null;
   const s = long / Math.max(W, H), w = Math.max(1, Math.round(W * s)), h = Math.max(1, Math.round(H * s));
   const out = new Uint8Array(w * h * 4);
   const c = makeCanvas(w, h), g = c.getContext('2d', { willReadFrequently: true });
   masks.forEach((m, i) => {
-    if (m.type !== 'brush' || !m.strokes?.length || i > 3) return;
+    if (i > 3) return;
+    if (m.type === 'ai' && m.ai?.d) {
+      // AI mask: a small greyscale grid (subject / sky), smoothly upscaled
+      const bits = Uint8Array.from(atob(m.ai.d), ch => ch.charCodeAt(0));
+      const sc = makeCanvas(m.ai.w, m.ai.h), sg = sc.getContext('2d'), id = sg.createImageData(m.ai.w, m.ai.h);
+      for (let k = 0; k < bits.length; k++) { id.data[k * 4 + 3] = bits[k]; }
+      sg.putImageData(id, 0, 0);
+      g.globalCompositeOperation = 'source-over';
+      g.clearRect(0, 0, w, h);
+      g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+      g.drawImage(sc, 0, 0, w, h);
+      sc.width = sc.height = 1;
+      const a = g.getImageData(0, 0, w, h).data;
+      for (let p = 0, q = 0; p < a.length; p += 4, q += 4) out[q + i] = a[p + 3];
+      return;
+    }
+    if (m.type !== 'brush' || !m.strokes?.length) return;
     g.globalCompositeOperation = 'source-over';
     g.clearRect(0, 0, w, h);
     for (const st of m.strokes) {
@@ -369,7 +407,7 @@ export function loadLutImage(name) {
 const MAIN_U = ['uImg', 'uLut', 'uCurve', 'uBlurA', 'uBlurB', 'uSeg', 'uBrush', 'uM', 'uTap', 'uOut', 'uAspect', 'uSeed',
   'uExp', 'uCon', 'uHi', 'uSh', 'uTemp', 'uTint', 'uSat', 'uVib', 'uSharp', 'uGrain', 'uVig', 'uFade', 'uLutAmt',
   'uClarity', 'uDehaze', 'uNR', 'uCurveOn', 'uHslOn', 'uBokeh', 'uBgExp', 'uSegOn', 'uShowMask',
-  'uHsl', 'uSplitSh', 'uSplitHi', 'uSplitBal', 'uSplitMid', 'uSplitBlend', 'uBri', 'uWhi', 'uBlk', 'uTex', 'uMaskType', 'uMaskA', 'uMaskB', 'uMaskAdj', 'uMaskAdj2'];
+  'uHsl', 'uSplitSh', 'uSplitHi', 'uSplitBal', 'uSplitMid', 'uSplitGlobal', 'uSplitBlend', 'uBri', 'uWhi', 'uBlk', 'uTex', 'uMaskType', 'uMaskA', 'uMaskB', 'uMaskAdj', 'uMaskAdj2'];
 
 function hueRGB(h) { // fully saturated hue → rgb offset from grey
   const f = n => { const k = (n + h / 30) % 12; return 0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1)); };
@@ -515,7 +553,7 @@ export class Renderer {
   }
 
   _syncBrush(masks) {
-    const key = JSON.stringify(masks.map(m => (m.type === 'brush' ? m.strokes : null))) + this.W + 'x' + this.H;
+    const key = JSON.stringify(masks.map(m => (m.type === 'brush' ? m.strokes : m.type === 'ai' ? m.ai?.d : null))) + this.W + 'x' + this.H;
     if (key === this.brushKey) return;
     this.brushKey = key;
     const r = rasterBrushes(masks, this.W, this.H);
@@ -570,16 +608,17 @@ export class Renderer {
     const mid = hueRGB(sp.mh ?? 30).map(x => x * n * ((sp.mhs ?? 0) / 100) * 0.25);
     gl.uniform3f(u.uSplitSh, ...sh); gl.uniform3f(u.uSplitHi, ...hi); gl.uniform1f(u.uSplitBal, n * sp.bal / 100);
     gl.uniform3f(u.uSplitMid, ...mid); gl.uniform1f(u.uSplitBlend, (sp.blend ?? 50) / 100);
+    gl.uniform3f(u.uSplitGlobal, ...hueRGB(sp.gh ?? 30).map(x => x * n * ((sp.ghs ?? 0) / 100) * 0.15));
     // portrait
     const seg = n && this.hasSeg && e.bokeh > 0 || (n && this.hasSeg && e.bgExp);
     gl.uniform1f(u.uSegOn, seg ? 1 : 0);
     gl.uniform1f(u.uBokeh, e.bokeh / 100); gl.uniform1f(u.uBgExp, (e.bgExp || 0) / 50);
     // masks
     const masks = n ? e.masks.slice(0, 4) : [];
-    if (masks.some(m => m.type === 'brush')) this._syncBrush(masks);
+    if (masks.some(m => m.type === 'brush' || m.type === 'ai')) this._syncBrush(masks);
     const T = new Float32Array(4), MA = new Float32Array(16), MB = new Float32Array(16), J1 = new Float32Array(16), J2 = new Float32Array(16);
     masks.forEach((m, i) => {
-      T[i] = { brush: 1, radial: 2, linear: 3 }[m.type] || 0;
+      T[i] = { brush: 1, ai: 1, radial: 2, linear: 3 }[m.type] || 0;
       if (m.type === 'radial') { const r = m.radial; MA.set([r.cx, r.cy, r.rx, r.ry], i * 4); MB.set([r.rot || 0, clamp(r.feather ?? 0.5, 0.02, 1), m.invert ? 1 : 0, 0], i * 4); }
       else if (m.type === 'linear') { const l = m.linear; MA.set([l.x0, l.y0, l.x1, l.y1], i * 4); MB.set([0, 0, m.invert ? 1 : 0, 0], i * 4); }
       else MB.set([0, 0, m.invert ? 1 : 0, 0], i * 4);

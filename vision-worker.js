@@ -243,7 +243,8 @@ const H = {
     const cur = current ? { x: current.x * A, y: current.y, w: current.w * A, h: current.h, k: 1 } : null;
     const { best, view } = bestCrop(s, scene, { cropA: cropA || A, live: false, current: cur });
     const c = best.c;
-    return { crop: { x: c.x / A, y: c.y, w: c.w / A, h: c.h }, score: best.score, currentScore: view.score, kind: s.kind, resolved: s.mode, horizon };
+    const box = s.box ? { x: s.box.x / A, y: s.box.y, w: s.box.w / A, h: s.box.h } : null;
+    return { crop: { x: c.x / A, y: c.y, w: c.w / A, h: c.h }, score: best.score, currentScore: view.score, kind: s.kind, resolved: s.mode, horizon, box };
   },
 
   // "Find best frame": top 3 crops across aspect ratios for a still (0–1 image coords).

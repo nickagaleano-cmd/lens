@@ -13,7 +13,7 @@ function idNumber(id = '', mod = 36) {
 
 const sign = v => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v);
 export function settingsLine(e) {
-  const short = { exposure: 'EV', contrast: 'Con', highlights: 'Hi', shadows: 'Sh', warmth: 'Warm', tint: 'Tint', saturation: 'Sat', vibrance: 'Vib', sharpness: 'Sharp', grain: 'Grain', vignette: 'Vig', fade: 'Fade', clarity: 'Clar', dehaze: 'Haze', nr: 'NR' };
+  const short = { brightness: 'Bri', whites: 'Wht', blacks: 'Blk', texture: 'Tex', exposure: 'EV', contrast: 'Con', highlights: 'Hi', shadows: 'Sh', warmth: 'Warm', tint: 'Tint', saturation: 'Sat', vibrance: 'Vib', sharpness: 'Sharp', grain: 'Grain', vignette: 'Vig', fade: 'Fade', clarity: 'Clar', dehaze: 'Haze', nr: 'NR' };
   const parts = ADJUST.filter(([k]) => e[k]).map(([k]) => (k === 'exposure' ? `EV ${e[k] > 0 ? '+' : '−'}${Math.abs(e[k] / 50).toFixed(1)}` : `${short[k]} ${sign(e[k])}`));
   const extra = [];
   if (e.curves && Object.values(e.curves).some(c => c.length > 2 || c[0][1] !== 0 || c[1][1] !== 1)) extra.push('Curves');

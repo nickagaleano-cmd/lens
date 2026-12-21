@@ -25,21 +25,33 @@ export const LIGHT = [
   ['exposure', 'Exposure', -100, 100], ['brightness', 'Brightness', -100, 100], ['contrast', 'Contrast', -100, 100],
   ['highlights', 'Highlights', -100, 100], ['shadows', 'Shadows', -100, 100],
   ['whites', 'Whites', -100, 100], ['blacks', 'Blacks', -100, 100],
-  ['fade', 'Fade', 0, 100], ['vignette', 'Vignette', -100, 100],
 ];
 export const COLOR = [
   ['warmth', 'Temperature', -100, 100], ['tint', 'Tint', -100, 100],
   ['saturation', 'Saturation', -100, 100], ['vibrance', 'Vibrance', -100, 100],
 ];
 // Colour grading: three wheels (drawn by the editor) plus these two sliders.
-export const GRADE_WHEELS = [['sh', 'shs', 'Shadows'], ['mh', 'mhs', 'Midtones'], ['hi', 'his', 'Highlights']];
+export const GRADE_WHEELS = [['sh', 'shs', 'Shadows'], ['mh', 'mhs', 'Midtones'], ['hi', 'his', 'Highlights'], ['gh', 'ghs', 'Global']];
 export const SPLIT = [['split.bal', 'Balance', -100, 100], ['split.blend', 'Blending', 0, 100]];
 export const DETAIL = [
-  ['sharpness', 'Sharpen', 0, 100], ['clarity', 'Clarity', -100, 100], ['texture', 'Texture', -100, 100],
-  ['dehaze', 'Dehaze', -100, 100], ['nr', 'Noise reduction', 0, 100], ['grain', 'Grain', 0, 100],
+  ['texture', 'Texture', -100, 100], ['clarity', 'Clarity', -100, 100], ['dehaze', 'Dehaze', -100, 100],
+  ['sharpness', 'Sharpen', 0, 100], ['nr', 'Noise reduction', 0, 100],
 ];
+export const EFFECTS = [['vignette', 'Vignette', -100, 100], ['grain', 'Grain', 0, 100], ['fade', 'Fade', 0, 100]];
+// Edit keys owned by each editor section (for "Reset <section>").
+export const SECTION_KEYS = {
+  presets: ['preset', 'strength'],
+  light: ['exposure', 'brightness', 'contrast', 'highlights', 'shadows', 'whites', 'blacks', 'curves'],
+  color: ['warmth', 'tint', 'saturation', 'vibrance', 'hsl'],
+  grade: ['split'],
+  masks: ['masks'],
+  detail: ['texture', 'clarity', 'dehaze', 'sharpness', 'nr'],
+  effects: ['vignette', 'grain', 'fade'],
+  portrait: ['bokeh', 'bgExp'],
+  border: ['border'],
+};
 export const PORTRAIT = [['bokeh', 'Background blur', 0, 100], ['bgExp', 'Background light', -100, 100]];
-export const ADJUST = [...LIGHT, ...COLOR, ...DETAIL];
+export const ADJUST = [...LIGHT, ...COLOR, ...DETAIL, ...EFFECTS];
 
 export const BORDERS = [
   { id: 'none', name: 'None' },
