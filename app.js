@@ -4,7 +4,7 @@ import { $, $$, clamp, icon, toast, store, uid, canvasToBlob, decodeImage, openS
 import { Camera, DemoSource } from './camera.js';
 import { Framer } from './framing.js';
 import { MODES, MODE, iou } from './score.js';
-import { aesthetic, aestheticReady } from './aesthetic.js';
+import { aesthetic, aestheticReady, stopAesthetic } from './aesthetic.js';
 import { POSES, figureSVG, poseMatch } from './poses.js';
 import { initVision, visionStatus, onVisionStatus, call, stopVision, segmentPerson } from './vision.js';
 import { listPhotos, getOriginal, addPhoto, savePhoto, putMask, pack, unpack } from './db.js';
@@ -38,7 +38,7 @@ if (params.get('demo')) cam.demo = new DemoSource(params.get('demo'), { still: p
 
 let F = { x: 0, y: 0, w: 1, h: 1 };   // viewfinder rect in CSS px
 let screen = 'camera';
-let camRunning = false, camStarting = null;
+let camRunning = false, camStarting = null, camStartedAt = 0;
 let softEv = 0, hwEv = 0;             // exposure bias: software (as an edit) or real (camera)
 
 // ============================================================ lazy modules
@@ -233,6 +233,8 @@ async function startCamera(facing = cam.facing) {
       await cam.setZoom(facing === 'user' ? Math.max(1, cam.zoom) : cam.zoom);
       snapBase = null; syncFrameTools();
       camRunning = true;
+      camStartedAt = performance.now();
+      cam.track?.addEventListener('ended', () => healCamera('ended'));
       S.facing = facing; save('facing');
       $('#start').hidden = true;
       video.classList.toggle('mirror', cam.mirrored);
@@ -258,6 +260,7 @@ function showStart(e) {
     NotFoundError: 'No camera was found on this device.',
     NotReadableError: 'The camera is busy in another app. Close it and try again.',
     InsecureError: 'Lens needs to be opened over HTTPS to use the camera.',
+    Stalled: 'The camera stopped. Tap below to turn it back on.',
   }[e?.name] || 'Camera access is needed to take photos.';
   $('#start-msg').textContent = msg;
   $('#start').hidden = false;
@@ -272,6 +275,7 @@ document.addEventListener('visibilitychange', () => {
     hiddenAt = Date.now();
     if (counting) counting.cancel = true;
     if (camRunning) stopCamera();
+    stopAesthetic();
   } else {
     // Long background stints: iOS may have reclaimed the worker's GPU contexts.
     if (Date.now() - hiddenAt > 120000) stopVision();
@@ -279,6 +283,33 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 addEventListener('pagehide', () => stopCamera());
+
+// Camera watchdog. iOS can end, mute or freeze the camera stream without any
+// page event (a call, Siri, Control Centre, another app, memory pressure) and
+// the preview just goes black. Check every 1.5 s and restart the camera; after
+// repeated failures show the "Turn on camera" screen instead of a black one.
+let lastVideoTime = -1, stalls = 0, heals = 0, healing = false;
+async function healCamera(why) {
+  if (healing || camStarting || screen !== 'camera' || document.hidden) return;
+  healing = true;
+  try {
+    stopCamera();
+    await sleep(350);
+    if (++heals > 3) { showStart({ name: 'Stalled' }); return; }
+    await startCamera();
+  } finally { healing = false; stalls = 0; lastVideoTime = -1; }
+}
+setInterval(() => {
+  if (screen !== 'camera' || document.hidden || !camRunning || camStarting || healing) return;
+  const tr = cam.track;
+  if (tr && (tr.readyState === 'ended' || tr.muted)) { healCamera('track'); return; }
+  if (video.paused) video.play().catch(() => {});
+  const t = video.currentTime;
+  if (t === lastVideoTime || video.readyState < 2) { if (++stalls >= 2) healCamera('stall'); }
+  else { stalls = 0; heals = 0; }
+  lastVideoTime = t;
+}, 1500);
+video.addEventListener('pause', () => { if (screen === 'camera' && camRunning && !document.hidden) video.play().catch(() => {}); });
 
 // First tap: unlock audio + ask for motion permission. On touch, iOS only
 // counts pointerup/touchend as a user gesture, not pointerdown.
@@ -839,7 +870,7 @@ function applyAesPick(res, t) {
   if (m) res.crop = m.c;
 }
 async function scoreAesthetics(res, t) {
-  if (aesBusy || !aestheticReady() || !res.alts || res.alts.length < 2 || t - lastAes < 1500 || t - lastFastAt < 600) return;
+  if (aesBusy || !aestheticReady() || !res.alts || res.alts.length < 2 || t - lastAes < 2500 || t - lastFastAt < 600 || t - camStartedAt < 4000) return;
   aesBusy = true; lastAes = t;
   try {
     const A = anaCanvas.width / anaCanvas.height, alts = res.alts;
@@ -1286,6 +1317,6 @@ startCamera();
 requestAnimationFrame(tick);
 onVisionStatus(st => { if (st === 'failed') toast('Smart framing unavailable — grids and capture still work', 3000); });
 // Test hook, only with ?demo=… (the fake camera used for automated checks).
-if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get aesPick() { return aesPick; }, get result() { return result; } };
+if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get aesPick() { return aesPick; }, get camRunning() { return camRunning; }, get heals() { return heals; }, get result() { return result; } };
 // Prefetch the heavier modules once the camera is up (instant later, cached for offline).
 setTimeout(() => { lib(); import('./editor.js'); renderMod(); }, 2500);
