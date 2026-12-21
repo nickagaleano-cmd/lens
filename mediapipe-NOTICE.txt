@@ -1,0 +1,8 @@
+Bundled third-party software (unmodified):
+
+- @mediapipe/tasks-vision 1.2.3 (vision_bundle.mjs, wasm/vision_wasm_internal.*)
+  Copyright Google LLC. Licensed under the Apache License, Version 2.0.
+- models/pose_landmarker_lite.task and models/efficientdet_lite0.tflite
+  MediaPipe / TensorFlow Lite models by Google, Apache License, Version 2.0.
+
+License text: https://www.apache.org/licenses/LICENSE-2.0

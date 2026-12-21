@@ -1,0 +1,732 @@
+// Non-destructive editor. The full-resolution original is the GPU texture
+// (mipmapped), the preview is rendered at screen resolution, and the stored
+// result is only the settings object — re-editable forever.
+import { $, $$, clamp, icon, toast, makeCanvas, freeCanvas, confirmSheet, askText, openSheet, canvasToBlob, onTaps, esc, dimsOf } from './util.js';
+import { Renderer, withShared, outputSize, geoInfo, normalizeEdits, LOOK_KEYS, HSL_COLORS, MASK_ADJ, DEFAULT_EDITS } from './gl.js';
+import { compose } from './borders.js';
+import { PRESETS, LIGHT, COLOR, SPLIT, DETAIL, PORTRAIT, BORDERS, loadCustomPresets, saveCustomPreset, deleteCustomPreset, applyLook, presetName } from './presets.js';
+import { analyzeStill, segmentPerson } from './vision.js';
+import { seedFor, loadMask } from './render.js';
+import { CurveEditor } from './curves.js';
+import { MaskOverlay, newMask } from './masks.js';
+import { putMask, kvGet, kvSet } from './db.js';
+import { autoLook } from './enhance.js';
+import { FULL as FULL_CROP, geoKeyOf, sameCrop, isFull, smartValid, pickFrame } from './frames.js';
+
+const FULL = Object.freeze({ x: 0, y: 0, w: 1, h: 1 });
+const RATIOS = [['free', 'Free', null], ['orig', 'Original', 'orig'], ['1:1', '1:1', 1], ['4:5', '4:5', 4 / 5], ['3:4', '3:4', 3 / 4], ['9:16', '9:16', 9 / 16], ['16:9', '16:9', 16 / 9]];
+const TABS = [['presets', 'Presets'], ['light', 'Light'], ['color', 'Color'], ['hsl', 'HSL'], ['curves', 'Curves'], ['detail', 'Detail'], ['masks', 'Masks'], ['portrait', 'Portrait'], ['crop', 'Crop'], ['border', 'Border']];
+const ADJ_LABEL = { exposure: 'Exposure', contrast: 'Contrast', saturation: 'Saturation', warmth: 'Warmth', clarity: 'Clarity', tint: 'Tint', highlights: 'Highlights', shadows: 'Shadows' };
+const getP = (o, k) => k.split('.').reduce((a, p) => a?.[p], o);
+const setP = (o, k, v) => { const ps = k.split('.'), last = ps.pop(); ps.reduce((a, p) => a[p], o)[last] = v; };
+
+export class Editor {
+  constructor({ onDone, onCancel }) {
+    this.onDone = onDone; this.onCancel = onCancel;
+    this.root = $('#editor');
+    this.canvas = $('#ed-canvas');
+    this.ctx = this.canvas.getContext('2d');
+    this.tool = $('#ed-tool');
+    this.cropEl = $('#ed-crop');
+    this.box = $('.box', this.cropEl);
+    this.renderer = null;
+    this.raf = 0;
+    this.comparing = false; this.showMask = false;
+    this.sel = {};
+    this.maskIdx = -1;
+    $('#ed-tablist').replaceChildren(...TABS.map(([id, name]) => {
+      const b = document.createElement('button');
+      b.dataset.tab = id; b.textContent = name; b.setAttribute('role', 'tab');
+      b.onclick = () => this.setTab(id);
+      return b;
+    }));
+    for (const [id, ic] of [['#ed-undo', 'undo'], ['#ed-redo', 'redo'], ['#ed-compare', 'compare'], ['#ed-auto', 'wand'], ['#ed-history', 'history'], ['#ed-more', 'more']]) $(id).innerHTML = icon(ic);
+    $('#ed-undo').onclick = () => this.undo();
+    $('#ed-redo').onclick = () => this.redo();
+    $('#ed-done').onclick = () => this.finish();
+    $('#ed-cancel').onclick = () => this.cancel();
+    $('#ed-auto').onclick = () => this.autoEnhance();
+    $('#ed-history').onclick = () => this.historyPanel();
+    $('#ed-more').onclick = () => this.moreMenu();
+    this.overlay = new MaskOverlay(this);
+    this._bindCompare();
+    this._bindCrop();
+    addEventListener('resize', () => this.root.classList.contains('active') && this.draw());
+  }
+
+  async open(rec, original) {
+    if (!this.renderer) this.renderer = new Renderer();
+    this.rec = rec;
+    this.e = normalizeEdits(rec.edits);
+    this.smart = rec.smart ? structuredClone(rec.smart) : null;
+    this.hist = [{ s: JSON.stringify(this.e), label: 'Opened' }]; this.hi = 0;
+    const [W0, H0] = dimsOf(original);
+    this.src = original; this.fullW = W0; this.fullH = H0;
+    this.renderer.setImage(original, W0, H0);
+    this.W = this.renderer.W; this.H = this.renderer.H;
+    // small proxy for thumbnails, histogram and auto-enhance
+    const s = Math.min(1, 512 / Math.max(W0, H0));
+    this.small = makeCanvas(W0 * s, H0 * s);
+    this.small.getContext('2d', { willReadFrequently: true }).drawImage(original, 0, 0, this.small.width, this.small.height);
+    this.lumHist = lumaHistogram(this.small);
+    this.seg = null; this.segState = 'none';
+    const mask = await loadMask(rec.id);
+    if (mask) { this.renderer.setSeg(mask); this.seg = mask; this.segState = 'ready'; } else this.renderer.setSeg(null);
+    await this.renderer.setLut(this.e.preset).catch(() => {});
+    this.custom = await loadCustomPresets().catch(() => []);
+    this.ratio = 'free'; this.maskIdx = this.e.masks.length ? 0 : -1;
+    this.thumbs = new Map();
+    this.setTab('presets');
+    this._syncHistoryButtons();
+    this._makePresetThumbs();
+  }
+  close() { freeCanvas(this.small); this.renderer?.releaseImage(); this.overlay.hide(); }
+
+  // ---------- history ----------
+  commit(label = 'Edit') {
+    const s = JSON.stringify(this.e);
+    if (s === this.hist[this.hi].s) return;
+    this.hist = this.hist.slice(0, this.hi + 1);
+    this.hist.push({ s, label }); this.hi++;
+    if (this.hist.length > 120) { this.hist.shift(); this.hi--; }
+    this._syncHistoryButtons();
+  }
+  undo() { if (this.hi > 0) { this.hi--; this._restore(); } }
+  redo() { if (this.hi < this.hist.length - 1) { this.hi++; this._restore(); } }
+  jump(i) { this.hi = clamp(i, 0, this.hist.length - 1); this._restore(); }
+  async _restore() {
+    this.e = JSON.parse(this.hist[this.hi].s);
+    this.maskIdx = Math.min(this.maskIdx, this.e.masks.length - 1);
+    await this.renderer.setLut(this.e.preset).catch(() => {});
+    this._syncHistoryButtons();
+    this.setTab(this.tab);
+  }
+  _syncHistoryButtons() {
+    $('#ed-undo').disabled = this.hi === 0;
+    $('#ed-redo').disabled = this.hi >= this.hist.length - 1;
+  }
+  get changed() { return JSON.stringify(this.e) !== JSON.stringify(normalizeEdits(this.rec.edits)) || JSON.stringify(this.smartOut()) !== JSON.stringify(this.rec.smart || null); }
+  // Smart-crop record to save: "applied" means the current crop *is* the smart frame.
+  smartOut() {
+    if (!this.smart) return null;
+    return { ...this.smart, applied: smartValid(this.smart, this.e.geo) && sameCrop(this.e.geo.crop, this.smart.crop) };
+  }
+
+  historyPanel() {
+    openSheet((s, close) => {
+      s.innerHTML = `<h2>Edit history</h2><p>Tap a step to jump back to it. Later steps stay until you make a new change.</p><div class="hist-list"></div>`;
+      const list = $('.hist-list', s);
+      this.hist.forEach((h, i) => {
+        const b = document.createElement('button');
+        b.className = 'hist-row' + (i === this.hi ? ' on' : '') + (i > this.hi ? ' future' : '');
+        b.innerHTML = `<span>${i + 1}</span><b>${esc(h.label)}</b>`;
+        b.onclick = () => { this.jump(i); close(); };
+        list.append(b);
+      });
+      requestAnimationFrame(() => $('.hist-row.on', list)?.scrollIntoView({ block: 'center' }));
+    });
+  }
+
+  moreMenu() {
+    openSheet(async (s, close) => {
+      const clip = await kvGet('clip', null);
+      s.innerHTML = `<h2>Edits</h2><div class="menu"></div>`;
+      const menu = $('.menu', s);
+      const item = (ic, label, fn, disabled = false) => {
+        const b = document.createElement('button');
+        b.className = 'menu-row'; b.disabled = disabled;
+        b.innerHTML = `${icon(ic)}<span>${label}</span>`;
+        b.onclick = () => { close(); fn(); };
+        menu.append(b);
+      };
+      item('copy', 'Copy edits', async () => { await kvSet('clip', Object.fromEntries(LOOK_KEYS.map(k => [k, this.e[k]]))); toast('Edits copied — paste on any photo'); });
+      item('download', 'Paste edits', async () => { applyLook(this.e, clip); await this.renderer.setLut(this.e.preset).catch(() => {}); this.commit('Paste edits'); this.setTab(this.tab); }, !clip);
+      item('star', 'Save as my preset', async () => {
+        const name = await askText('Name this preset', { placeholder: 'e.g. Warm evenings' });
+        if (!name) return;
+        this.custom = await saveCustomPreset(name, this.e);
+        this._makePresetThumbs();
+        toast(`Saved “${name}”`);
+      });
+      item('undo', 'Reset all edits', () => { const geo = this.e.geo; this.e = normalizeEdits({ geo }); this.commit('Reset all'); this.setTab(this.tab); });
+    });
+  }
+
+  async finish() {
+    const rec = this.rec, changed = this.changed;
+    if (changed) { rec.edits = structuredClone(this.e); rec.smart = this.smartOut(); }
+    this.close();
+    await this.onDone(rec, changed);
+  }
+  async cancel() {
+    if (this.changed && !(await confirmSheet('Discard edits?', 'Your changes to this photo will be lost.', 'Discard'))) return;
+    this.close();
+    this.onCancel();
+  }
+
+  // ---------- drawing ----------
+  draw() {
+    if (this.raf) return;
+    this.raf = requestAnimationFrame(() => { this.raf = 0; this._draw(); });
+  }
+  _draw() {
+    const e = this.e, tab = this.tab, cropMode = tab === 'crop';
+    const crop = cropMode ? FULL : e.geo.crop;
+    const [iw, ih] = outputSize(e.geo, this.W, this.H, crop);
+    const stage = $('#ed-stage');
+    const availW = stage.clientWidth - 24, availH = stage.clientHeight - 24;
+    if (availW < 10 || availH < 10) return;
+    const dpr = Math.min(devicePixelRatio || 1, 3);
+    const fit = Math.min((availW * dpr) / iw, (availH * dpr) / ih, 1);
+    const ow = Math.max(1, Math.round(iw * fit)), oh = Math.max(1, Math.round(ih * fit));
+    const showMask = tab === 'masks' && this.showMask ? this.maskIdx : -1;
+    let out = this.renderer.render(e, ow, oh, { neutral: this.comparing, crop, seed: seedFor(this.rec.id), showMask });
+    if (!cropMode && tab !== 'masks' && e.border !== 'none') out = compose(out, e, this.rec, outputSize(e.geo, this.fullW, this.fullH));
+    if (this.canvas.width !== out.width || this.canvas.height !== out.height) { this.canvas.width = out.width; this.canvas.height = out.height; }
+    const k = Math.min(availW / out.width, availH / out.height);
+    this.canvas.style.width = `${out.width * k}px`;
+    this.canvas.style.height = `${out.height * k}px`;
+    this.ctx.drawImage(out, 0, 0);
+    if (out !== this.renderer.canvas) freeCanvas(out);
+    if (cropMode) this._placeCrop();
+    if (tab === 'masks') this.overlay.place(); else this.overlay.hide();
+  }
+
+  // ---------- tabs ----------
+  setTab(tab) {
+    this.tab = tab;
+    $$('#ed-tabs [data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+    $('#ed-tabs [data-tab].on')?.scrollIntoView({ inline: 'center', block: 'nearest' });
+    this.cropEl.hidden = tab !== 'crop';
+    this.tool.replaceChildren();
+    this.tool.className = 'tool-' + tab;
+    ({ presets: () => this._presetsUI(), light: () => this._sliders('light', LIGHT), color: () => this._sliders('color', [...COLOR, ...SPLIT]),
+      hsl: () => this._hslUI(), curves: () => this._curvesUI(), detail: () => this._sliders('detail', DETAIL), masks: () => this._masksUI(),
+      portrait: () => this._portraitUI(), crop: () => this._cropUI(), border: () => this._borderUI() })[tab]();
+    this.draw();
+  }
+
+  // One row of value chips + a slider for the selected one.
+  _sliders(tab, defs, get = k => getP(this.e, k), set = (k, v) => setP(this.e, k, v), dflt = k => getP(DEFAULT_EDITS, k) ?? 0, prefix = '') {
+    const key = defs.some(d => d[0] === this.sel[tab]) ? this.sel[tab] : defs[0][0];
+    const row = document.createElement('div');
+    row.className = 'hscroll';
+    for (const [k, label] of defs) {
+      const b = document.createElement('button');
+      const v = get(k);
+      b.className = 'tool-chip' + (k === key ? ' on' : '') + (v !== dflt(k) ? ' set' : '');
+      b.innerHTML = `<span class="dial">${Math.round(v)}</span><span>${label}</span>`;
+      onTaps(b, {
+        single: () => { if (this.sel[tab] !== k) { this.sel[tab] = k; this.setTab(this.tab); } },
+        double: () => { set(k, dflt(k)); this.commit(`${prefix}${label} reset`); this.setTab(this.tab); },
+      });
+      row.append(b);
+    }
+    const [, label, min, max] = defs.find(d => d[0] === key);
+    const slider = this._slider(label, () => get(key), v => set(key, v), min, max, 1, () => {
+      const chip = $('.tool-chip.on', row);
+      $('.dial', chip).textContent = Math.round(get(key));
+      chip.classList.toggle('set', get(key) !== dflt(key));
+    }, () => dflt(key), prefix);
+    if (key.endsWith('.sh') || key.endsWith('.hi')) slider.classList.add('hue');
+    this.tool.append(slider, row);
+    requestAnimationFrame(() => $('.tool-chip.on', row)?.scrollIntoView({ inline: 'center', block: 'nearest' }));
+  }
+
+  _slider(label, get, set, min, max, step = 1, onInput, dflt = () => 0, prefix = '') {
+    const row = document.createElement('div');
+    row.className = 'slider-row';
+    row.innerHTML = `<label></label><input type="range"><output></output>`;
+    const [lab, input, out] = row.children;
+    lab.textContent = label;
+    Object.assign(input, { min, max, step });
+    input.value = get();
+    input.setAttribute('aria-label', label);
+    const fmt = v => (step < 1 ? `${(+v).toFixed(1)}°` : String(Math.round(v)));
+    out.textContent = fmt(get());
+    input.oninput = () => { set(+input.value); out.textContent = fmt(input.value); onInput?.(); this.draw(); };
+    input.onchange = () => this.commit(`${prefix}${label} ${fmt(input.value)}`);
+    onTaps(out, { double: () => { set(dflt()); input.value = get(); out.textContent = fmt(get()); onInput?.(); this.commit(`${prefix}${label} reset`); this.draw(); } });
+    return row;
+  }
+
+  // ---------- presets ----------
+  _presetsUI() {
+    const row = document.createElement('div');
+    row.className = 'hscroll';
+    const active = this.e.preset || null;
+    const mk = (id, name, apply, { custom } = {}) => {
+      const b = document.createElement('button');
+      b.className = 'preset' + (custom ? ' custom' : '') + (!custom && active === id ? ' on' : '');
+      b.dataset.id = id ?? '';
+      if (id === null) b.innerHTML = `<span class="none">∅</span>`;
+      else b.append(this.thumbs.get(id) ? cloneCanvas(this.thumbs.get(id)) : makeCanvas(2, 2));
+      b.insertAdjacentHTML('beforeend', `<span>${custom ? '★ ' : ''}${esc(name)}</span>`);
+      b.onclick = apply;
+      if (custom) {
+        let t = 0;
+        b.addEventListener('pointerdown', () => { t = setTimeout(async () => {
+          if (await confirmSheet(`Delete “${name}”?`, 'This removes the preset. Photos already edited keep their look.')) {
+            this.custom = await deleteCustomPreset(id.slice(2)); this.setTab('presets');
+          }
+        }, 600); });
+        for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(ev, () => clearTimeout(t));
+      }
+      return b;
+    };
+    row.append(mk(null, 'Original', () => { this.e.preset = null; this.commit('Preset off'); this.setTab('presets'); }));
+    for (const p of this.custom) row.append(mk('c:' + p.id, p.name, async () => {
+      applyLook(this.e, p.look);
+      await this.renderer.setLut(this.e.preset).catch(() => {});
+      this.commit(`Preset ${p.name}`); this.setTab('presets');
+    }, { custom: true }));
+    for (const p of PRESETS) row.append(mk(p.id, p.name, async () => {
+      if (this.e.preset === p.id) return;
+      this.e.preset = p.id;
+      await this.renderer.setLut(p.id).catch(() => toast('Preset failed to load'));
+      this.commit(`Preset ${p.name}`); this.setTab('presets');
+    }));
+    this.tool.append(row);
+    if (this.e.preset) this.tool.append(this._slider(`${presetName(this.e.preset)} strength`, () => this.e.strength, v => (this.e.strength = v), 0, 100, 1, null, () => 80));
+    else {
+      const hint = document.createElement('p');
+      hint.className = 'tool-note';
+      hint.textContent = 'Save your own look from ⋯ › Save as my preset. Long-press a ★ preset to delete it.';
+      this.tool.append(hint);
+    }
+    requestAnimationFrame(() => $('.preset.on', row)?.scrollIntoView({ inline: 'center', block: 'nearest' }));
+  }
+
+  // ---------- HSL ----------
+  _hslUI() {
+    const i = this.sel.hslColor ?? 0;
+    const dots = document.createElement('div');
+    dots.className = 'hsl-dots';
+    HSL_COLORS.forEach((c, j) => {
+      const b = document.createElement('button');
+      b.className = 'hsl-dot' + (j === i ? ' on' : '') + (this.e.hsl[j].some(Boolean) ? ' set' : '');
+      b.style.setProperty('--c', c.css);
+      b.setAttribute('aria-label', c.name);
+      b.onclick = () => { this.sel.hslColor = j; this.setTab('hsl'); };
+      dots.append(b);
+    });
+    const name = HSL_COLORS[i].name;
+    const t = this.e.hsl[i];
+    this.tool.append(dots,
+      this._slider(`${name} hue`, () => t[0], v => (t[0] = v), -100, 100, 1, null, () => 0),
+      this._slider(`${name} sat`, () => t[1], v => (t[1] = v), -100, 100, 1, null, () => 0),
+      this._slider(`${name} light`, () => t[2], v => (t[2] = v), -100, 100, 1, null, () => 0));
+  }
+
+  _curvesUI() {
+    const ed = new CurveEditor({ get: () => this.e.curves, onChange: () => this.draw(), onCommit: l => this.commit(l), hist: this.lumHist });
+    this.tool.append(ed.el);
+  }
+
+  // ---------- masks ----------
+  _masksUI() {
+    const top = document.createElement('div');
+    top.className = 'opt-row';
+    const add = (type, ic, label) => {
+      const b = document.createElement('button');
+      b.className = 'opt'; b.innerHTML = `${icon(ic)}<span>${label}</span>`;
+      b.disabled = this.e.masks.length >= 4;
+      b.onclick = () => { this.e.masks.push(newMask(type)); this.maskIdx = this.e.masks.length - 1; this.commit(`Add ${label.toLowerCase()} mask`); this.setTab('masks'); };
+      top.append(b);
+    };
+    this.e.masks.forEach((m, j) => {
+      const b = document.createElement('button');
+      b.className = 'opt' + (j === this.maskIdx ? ' on' : '');
+      b.textContent = `${j + 1} · ${m.type[0].toUpperCase()}${m.type.slice(1)}`;
+      b.onclick = () => { this.maskIdx = j; this.setTab('masks'); };
+      top.append(b);
+    });
+    add('brush', 'brush', 'Brush'); add('radial', 'radial', 'Radial'); add('linear', 'linear', 'Linear');
+    this.tool.append(top);
+    const m = this.e.masks[this.maskIdx];
+    if (!m) {
+      const p = document.createElement('p'); p.className = 'tool-note';
+      p.textContent = 'Add a mask to adjust part of the photo: brush to paint, radial for a spot, linear for skies and gradients (up to 4).';
+      this.tool.append(p);
+      return;
+    }
+    const tools = document.createElement('div');
+    tools.className = 'opt-row';
+    const tog = (label, on, fn) => { const b = document.createElement('button'); b.className = 'opt' + (on ? ' on' : ''); b.textContent = label; b.onclick = fn; tools.append(b); };
+    tog('Show', this.showMask, () => { this.showMask = !this.showMask; this.setTab('masks'); });
+    tog('Invert', m.invert, () => { m.invert = !m.invert; this.commit('Invert mask'); this.setTab('masks'); });
+    if (m.type === 'brush') {
+      tog('Erase', this.overlay.erase, () => { this.overlay.erase = !this.overlay.erase; this.setTab('masks'); });
+      tog('Clear', false, () => { m.strokes = []; this.commit('Clear brush'); this.setTab('masks'); });
+    }
+    tog('Delete', false, () => { this.e.masks.splice(this.maskIdx, 1); this.maskIdx = Math.min(this.maskIdx, this.e.masks.length - 1); this.commit('Delete mask'); this.setTab('masks'); });
+    this.tool.append(tools);
+    if (m.type === 'brush') this.tool.append(this._slider('Brush size', () => this.overlay.brushSize, v => (this.overlay.brushSize = v), 8, 120, 1, null, () => 36));
+    if (m.type === 'radial') this.tool.append(this._slider('Feather', () => Math.round(m.radial.feather * 100), v => (m.radial.feather = v / 100), 2, 100, 1, null, () => 50));
+    const defs = MASK_ADJ.map(k => [k, ADJ_LABEL[k], -100, 100]);
+    this._sliders('mask', defs, k => m.adj[k] || 0, (k, v) => (m.adj[k] = v), () => 0, `Mask ${this.maskIdx + 1} `);
+  }
+
+  // ---------- portrait ----------
+  async _portraitUI() {
+    const note = document.createElement('p');
+    note.className = 'tool-note';
+    this.tool.append(note);
+    if (this.segState === 'none') {
+      this.segState = 'busy';
+      note.textContent = 'Finding the person… (on-device)';
+      try {
+        const r = await segmentPerson(this.src);
+        if (!r || r.coverage < 0.01) { this.segState = 'empty'; }
+        else {
+          const c = maskCanvas(r);
+          this.seg = c; this.renderer.setSeg(c); this.segState = 'ready';
+          putMask(this.rec.id, await canvasToBlob(c, 'image/png')).catch(() => {});
+          if (!this.e.bokeh) { this.e.bokeh = 45; this.commit('Portrait blur 45'); }
+        }
+      } catch { this.segState = 'failed'; }
+      if (this.tab === 'portrait') this.setTab('portrait');
+      return;
+    }
+    if (this.segState === 'busy') { note.textContent = 'Finding the person…'; return; }
+    if (this.segState !== 'ready') {
+      note.textContent = this.segState === 'empty' ? 'No person found — portrait blur works on people.' : 'Segmentation couldn’t run on this device.';
+      return;
+    }
+    note.textContent = 'Blur and light the background behind the person. Adjustable any time.';
+    this._sliders('portrait', PORTRAIT);
+  }
+
+  _borderUI() {
+    const row = document.createElement('div');
+    row.className = 'opt-row';
+    for (const b of BORDERS) {
+      const btn = document.createElement('button');
+      btn.className = 'opt' + (this.e.border === b.id ? ' on' : '');
+      btn.textContent = b.name;
+      btn.onclick = () => { this.e.border = b.id; this.commit(`Border ${b.name}`); this.setTab('border'); };
+      row.append(btn);
+    }
+    const note = document.createElement('p');
+    note.className = 'tool-note';
+    note.textContent = this.e.border === 'specs' ? 'Prints date, zoom, lens and your settings under the photo.' : 'Borders are part of the exported photo.';
+    this.tool.append(row, note);
+  }
+
+  // ---------- auto enhance ----------
+  autoEnhance() {
+    const look = autoLook(this.small);
+    Object.assign(this.e, look);
+    this.commit('Auto enhance');
+    this.setTab(this.tab === 'crop' ? 'light' : this.tab);
+    toast('Auto enhanced — tweak anything, or undo');
+  }
+
+  // ---------- crop ----------
+  _cropUI() {
+    const row = document.createElement('div');
+    row.className = 'opt-row';
+    for (const [id, name] of RATIOS) {
+      const b = document.createElement('button');
+      b.className = 'opt' + (this.ratio === id ? ' on' : '');
+      b.textContent = name;
+      b.onclick = () => { this.ratio = id; this._applyRatio(); this.setTab('crop'); };
+      row.append(b);
+    }
+    const acts = document.createElement('div');
+    acts.className = 'opt-row';
+    const act = (ic, label, fn) => {
+      const b = document.createElement('button');
+      b.className = 'opt';
+      b.innerHTML = `${icon(ic)}<span>${label}</span>`;
+      b.onclick = fn;
+      acts.append(b);
+    };
+    const applied = smartValid(this.smart, this.e.geo) && sameCrop(this.e.geo.crop, this.smart.crop);
+    act('cropSmart', applied ? 'Smart crop ✓' : this.smart ? 'Reapply smart crop' : 'Smart crop', () => this._smartCrop());
+    act('cropOff', 'Remove crop', () => this._removeCrop());
+    act('frame', 'Top 3', () => this._pickFrame());
+    act('level', 'Auto level', () => this._autoCrop(true));
+    act('rotate', 'Rotate', () => {
+      const g = this.e.geo, c = g.crop;
+      g.rot = (g.rot + 1) % 4;
+      g.crop = { x: 1 - (c.y + c.h), y: c.x, w: c.h, h: c.w };
+      if (this.ratio !== 'orig') this.ratio = 'free';
+      this.commit('Rotate'); this.setTab('crop');
+    });
+    act('mirror', 'Flip', () => {
+      const c = this.e.geo.crop;
+      this.e.geo.flip = !this.e.geo.flip;
+      c.x = 1 - (c.x + c.w);
+      this.commit('Flip'); this.draw();
+    });
+    act('undo', 'Reset', () => {
+      this.e.geo = { rot: 0, flip: false, straighten: 0, crop: { ...FULL } };
+      this.ratio = 'free';
+      this.commit('Reset crop'); this.setTab('crop');
+    });
+    this.tool.append(this._slider('Straighten', () => this.e.geo.straighten, v => (this.e.geo.straighten = v), -45, 45, 0.1), row, acts);
+    this.cropEl.classList.toggle('locked', this.ratio !== 'free');
+  }
+
+  // ---------- smart crop (non-destructive) ----------
+  // Glides the crop box to `to` over ~250 ms, then records one history step.
+  _animateCrop(to, label) {
+    const from = { ...this.e.geo.crop }, t0 = performance.now();
+    cancelAnimationFrame(this.cropAnim);
+    const step = now => {
+      const k = Math.min(1, (now - t0) / 250), e = 1 - Math.pow(1 - k, 3);
+      this.e.geo.crop = Object.fromEntries(['x', 'y', 'w', 'h'].map(q => [q, from[q] + (to[q] - from[q]) * e]));
+      this._draw();
+      if (k < 1) { this.cropAnim = requestAnimationFrame(step); return; }
+      this.e.geo.crop = { ...to };
+      this.commit(label);
+      this.setTab('crop');
+    };
+    this.cropAnim = requestAnimationFrame(step);
+  }
+  async _smartCrop() {
+    if (smartValid(this.smart, this.e.geo)) {
+      if (sameCrop(this.e.geo.crop, this.smart.crop)) { toast('Smart crop is already applied'); return; }
+      this.ratio = 'free';
+      this._animateCrop(this.smart.crop, 'Smart crop');
+      toast('Smart crop applied — “Remove crop” brings the original back', 2200);
+      return;
+    }
+    // none stored (or the photo was rotated since): find the best frame now
+    const pick = await this._frames(true);
+    if (pick) toast('Smart crop applied — “Remove crop” brings the original back', 2200);
+  }
+  _removeCrop() {
+    if (isFull(this.e.geo.crop)) { toast('Already showing the full original'); return; }
+    this.ratio = 'free';
+    this._animateCrop({ ...FULL_CROP }, 'Remove crop');
+    toast(this.smart ? 'Original restored — “Reapply smart crop” brings the frame back' : 'Original restored', 2200);
+  }
+  _pickFrame() { this._frames(false); }
+  async _frames(autoPickBest) {
+    toast('Finding the best frames…', 3000);
+    const { Wr, Hr } = geoInfo(this.e.geo, this.W, this.H);
+    const sc = Math.min(1, 640 / Math.max(Wr, Hr));
+    this.renderer.render(this.e, Math.round(Wr * sc), Math.round(Hr * sc), { neutral: true, crop: FULL });
+    const c = makeCanvas(this.renderer.canvas.width, this.renderer.canvas.height);
+    c.getContext('2d').drawImage(this.renderer.canvas, 0, 0);
+    this.draw();
+    let pick;
+    if (autoPickBest) {
+      const { findFrames } = await import('./vision.js');
+      const { aspectsFor } = await import('./frames.js');
+      const res = await findFrames(c, aspectsFor(c.width / c.height).slice(0, 1)).catch(() => null);
+      pick = res?.list?.[0] || { none: true };
+    } else pick = await pickFrame(c, { current: this.e.geo.crop });
+    freeCanvas(c);
+    $('#toast').classList.remove('show');
+    if (!pick) return null;
+    if (pick.none) { toast('Already well framed — no better crop found'); return null; }
+    this.smart = { crop: pick.crop, applied: true, from: autoPickBest ? 'editor' : 'find', geoKey: geoKeyOf(this.e.geo), at: Date.now() };
+    this.ratio = 'free';
+    this._animateCrop(pick.crop, autoPickBest ? 'Smart crop' : `Smart crop · ${pick.label}`);
+    return pick;
+  }
+
+  _rn() {
+    const id = this.ratio;
+    if (id === 'free') return null;
+    const { Wr, Hr } = geoInfo(this.e.geo, this.W, this.H);
+    const px = id === 'orig' ? Wr / Hr : RATIOS.find(r => r[0] === id)[2];
+    return (px * Hr) / Wr;
+  }
+  _applyRatio() {
+    const rn = this._rn();
+    if (!rn) return;
+    const c = this.e.geo.crop, cx = c.x + c.w / 2, cy = c.y + c.h / 2;
+    let w = rn >= 1 ? 1 : rn, h = w / rn;
+    if (h > 1) { h = 1; w = rn; }
+    this.e.geo.crop = { x: clamp(cx - w / 2, 0, 1 - w), y: clamp(cy - h / 2, 0, 1 - h), w, h };
+    this.commit(`Crop ${this.ratio}`);
+  }
+
+  // Framing engine on the straightened full frame (Auto crop), or its horizon
+  // estimate (Auto level).
+  async _autoCrop(levelOnly) {
+    toast(levelOnly ? 'Finding the horizon…' : 'Finding the best crop…', 2500);
+    const { Wr, Hr } = geoInfo(this.e.geo, this.W, this.H);
+    const s = Math.min(1, 640 / Math.max(Wr, Hr));
+    const w = Math.round(Wr * s), h = Math.round(Hr * s);
+    this.renderer.render(this.e, w, h, { neutral: true, crop: FULL });
+    const c = makeCanvas(w, h);
+    c.getContext('2d').drawImage(this.renderer.canvas, 0, 0);
+    const cur = this.e.geo.crop, rn = this._rn();
+    const pixA = rn ? (rn * Wr) / Hr : (cur.w * Wr) / (cur.h * Hr);
+    const res = await analyzeStill(c, { cropA: pixA, current: cur }).catch(() => null);
+    freeCanvas(c);
+    this.draw();
+    if (levelOnly) {
+      const a = res?.horizon;
+      if (!a || a.strength < 3 || Math.abs(a.angle) < 0.3 || Math.abs(a.angle) > 15) { toast('No clear horizon to level against'); return; }
+      this.e.geo.straighten = clamp(+(this.e.geo.straighten - a.angle).toFixed(1), -45, 45);
+      this.commit('Auto level'); this.setTab('crop');
+      toast(`Levelled by ${(-a.angle).toFixed(1)}°`);
+      return;
+    }
+    if (!res?.crop) { toast('No clear subject found — try cropping by hand'); return; }
+    this.e.geo.crop = res.crop;
+    this.commit('Auto crop');
+    this.setTab('crop');
+    toast('Auto-cropped with the framing engine');
+  }
+
+  _placeCrop() {
+    const cr = this.canvas.getBoundingClientRect(), st = $('#ed-stage').getBoundingClientRect();
+    Object.assign(this.cropEl.style, { left: `${cr.left - st.left}px`, top: `${cr.top - st.top}px`, width: `${cr.width}px`, height: `${cr.height}px` });
+    const c = this.drag?.cur || this.e.geo.crop;
+    Object.assign(this.box.style, { left: `${c.x * cr.width}px`, top: `${c.y * cr.height}px`, width: `${c.w * cr.width}px`, height: `${c.h * cr.height}px` });
+  }
+
+  _bindCrop() {
+    const MIN = 0.08, ptrs = new Map();
+    // two fingers on the box: pinch to resize (keeping its shape) and move
+    const pinchMove = () => {
+      const p = this.pinchC, [a, b] = [...ptrs.values()], st = p.start;
+      const k = Math.hypot(a.x - b.x, a.y - b.y) / p.d;
+      let w = st.w * k, h = st.h * k;
+      const lim = Math.min(1 / w, 1 / h, 1); if (lim < 1) { w *= lim; h *= lim; }
+      if (w < MIN || h < MIN) { const u = Math.max(MIN / w, MIN / h); w *= u; h *= u; }
+      const cx = st.x + st.w / 2 + ((a.x + b.x) / 2 - p.m.x) / p.r.width, cy = st.y + st.h / 2 + ((a.y + b.y) / 2 - p.m.y) / p.r.height;
+      this.drag = { cur: { x: clamp(cx - w / 2, 0, 1 - w), y: clamp(cy - h / 2, 0, 1 - h), w, h }, pinch: true };
+      this._placeCrop();
+    };
+    this.box.addEventListener('pointerdown', ev => {
+      ptrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      if (ptrs.size === 2) {
+        ev.preventDefault();
+        this.box.setPointerCapture(ev.pointerId);
+        const [a, b] = [...ptrs.values()];
+        this.pinchC = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, m: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, start: { ...(this.drag?.cur || this.e.geo.crop) }, r: this.cropEl.getBoundingClientRect() };
+        return;
+      }
+    }, true);
+    this.box.addEventListener('pointermove', ev => {
+      if (!ptrs.has(ev.pointerId)) return;
+      ptrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      if (this.pinchC && ptrs.size >= 2) { ev.stopImmediatePropagation(); pinchMove(); }
+    }, true);
+    const lift = ev => {
+      ptrs.delete(ev.pointerId);
+      if (this.pinchC && ptrs.size < 2) {
+        this.pinchC = null;
+        if (this.drag?.pinch) { this.e.geo.crop = this.drag.cur; this.drag = null; this.ratio = this.ratio === 'free' ? 'free' : this.ratio; this.commit('Crop'); this._placeCrop(); }
+        ev.stopImmediatePropagation();
+      }
+    };
+    this.box.addEventListener('pointerup', lift, true);
+    this.box.addEventListener('pointercancel', lift, true);
+    this.box.addEventListener('pointerdown', ev => {
+      if (this.pinchC) return;
+      ev.preventDefault();
+      const mode = ev.target.dataset.h || 'move';
+      if (this.ratio !== 'free' && mode.length === 1) return;
+      const r = this.cropEl.getBoundingClientRect();
+      this.drag = { mode, r, sx: ev.clientX, sy: ev.clientY, start: { ...this.e.geo.crop }, cur: { ...this.e.geo.crop } };
+      this.box.setPointerCapture(ev.pointerId);
+    });
+    this.box.addEventListener('pointermove', ev => {
+      const d = this.drag;
+      if (!d) return;
+      const dx = (ev.clientX - d.sx) / d.r.width, dy = (ev.clientY - d.sy) / d.r.height;
+      const s = d.start;
+      let l = s.x, t = s.y, r = s.x + s.w, b = s.y + s.h;
+      const rn = this._rn();
+      if (d.mode === 'move') {
+        d.cur = { x: clamp(s.x + dx, 0, 1 - s.w), y: clamp(s.y + dy, 0, 1 - s.h), w: s.w, h: s.h };
+      } else if (rn) {
+        const dirX = d.mode.includes('e') ? 1 : -1, dirY = d.mode.includes('s') ? 1 : -1;
+        const ax = dirX > 0 ? l : r, ay = dirY > 0 ? t : b;
+        const px = (dirX > 0 ? r : l) + dx, py = (dirY > 0 ? b : t) + dy;
+        let w = Math.max(Math.abs(px - ax), Math.abs(py - ay) * rn);
+        w = Math.max(MIN, Math.min(w, dirX > 0 ? 1 - ax : ax, (dirY > 0 ? 1 - ay : ay) * rn));
+        const h = w / rn;
+        d.cur = { x: dirX > 0 ? ax : ax - w, y: dirY > 0 ? ay : ay - h, w, h };
+      } else {
+        if (d.mode.includes('w')) l = clamp(l + dx, 0, r - MIN);
+        if (d.mode.includes('e')) r = clamp(r + dx, l + MIN, 1);
+        if (d.mode.includes('n')) t = clamp(t + dy, 0, b - MIN);
+        if (d.mode.includes('s')) b = clamp(b + dy, t + MIN, 1);
+        d.cur = { x: l, y: t, w: r - l, h: b - t };
+      }
+      this._placeCrop();
+    });
+    const end = () => {
+      if (!this.drag) return;
+      this.e.geo.crop = this.drag.cur;
+      this.drag = null;
+      this.commit('Crop');
+      this._placeCrop();
+    };
+    this.box.addEventListener('pointerup', end);
+    this.box.addEventListener('pointercancel', end);
+  }
+
+  // ---------- compare ----------
+  _bindCompare() {
+    const on = () => { if (this.tab === 'crop' || this.tab === 'masks') return; this.comparing = true; $('#ed-label').hidden = false; this.draw(); };
+    const off = () => { if (!this.comparing) return; this.comparing = false; $('#ed-label').hidden = true; this.draw(); };
+    const btn = $('#ed-compare');
+    btn.addEventListener('pointerdown', e => { e.preventDefault(); on(); });
+    for (const t of ['pointerup', 'pointercancel', 'pointerleave']) btn.addEventListener(t, off);
+    let timer = 0;
+    this.canvas.addEventListener('pointerdown', () => { timer = setTimeout(on, 220); });
+    for (const t of ['pointerup', 'pointercancel', 'pointerleave']) this.canvas.addEventListener(t, () => { clearTimeout(timer); off(); });
+    this.canvas.addEventListener('contextmenu', e => e.preventDefault());
+  }
+
+  // ---------- preset thumbnails ----------
+  async _makePresetThumbs() {
+    const size = 128, rec = this.rec;
+    const e = structuredClone(this.e);
+    e.border = 'none'; e.masks = []; e.bokeh = 0; e.bgExp = 0;
+    const [iw, ih] = outputSize(e.geo, this.small.width, this.small.height);
+    const s = Math.min(iw, ih), c = e.geo.crop;
+    e.geo.crop = { x: c.x + (c.w * (1 - s / iw)) / 2, y: c.y + (c.h * (1 - s / ih)) / 2, w: (c.w * s) / iw, h: (c.h * s) / ih };
+    const jobs = [
+      ...this.custom.map(p => ['c:' + p.id, applyLook(structuredClone(e), p.look)]),
+      ...PRESETS.map(p => [p.id, { ...e, preset: p.id, strength: 100 }]),
+    ];
+    await withShared(async r => {
+      r.setImage(this.small, this.small.width, this.small.height);
+      for (const [id, ed] of jobs) {
+        if (this.rec !== rec) break;
+        try {
+          await r.setLut(ed.preset);
+          r.render(ed, size, size);
+          const t = makeCanvas(size, size);
+          t.getContext('2d').drawImage(r.canvas, 0, 0);
+          this.thumbs.set(id, t);
+          const slot = $(`.preset[data-id="${CSS.escape(id)}"] canvas`, this.tool);
+          if (slot) slot.replaceWith(cloneCanvas(t));
+        } catch { /* missing LUT: leave blank */ }
+      }
+      r.releaseImage();
+    });
+  }
+}
+
+function cloneCanvas(src) {
+  const c = makeCanvas(src.width, src.height);
+  c.getContext('2d').drawImage(src, 0, 0);
+  return c;
+}
+
+function lumaHistogram(c) {
+  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, h = new Array(64).fill(0);
+  for (let i = 0; i < d.length; i += 4) h[Math.min(63, (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) >> 2)]++;
+  return h;
+}
+
+// Segmentation result → canvas with the mask in RGB (R is what the shader reads).
+function maskCanvas({ w, h, data }) {
+  const c = makeCanvas(w, h), g = c.getContext('2d'), img = g.createImageData(w, h);
+  for (let i = 0; i < data.length; i++) { const v = data[i]; img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = v; img.data[i * 4 + 3] = 255; }
+  g.putImageData(img, 0, 0);
+  return c;
+}

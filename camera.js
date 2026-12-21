@@ -1,0 +1,187 @@
+// getUserMedia wrapper: lens choice, hardware + digital zoom, focus/exposure/
+// white balance where the browser exposes them, and frame grabs.
+import { clamp, makeCanvas } from './util.js';
+
+const SUPPORTED = navigator.mediaDevices?.getSupportedConstraints?.() || {};
+
+export class Camera {
+  constructor(video) {
+    this.video = video;
+    this.stream = null;
+    this.track = null;
+    this.caps = {};
+    this.facing = 'environment';
+    this.lens = 'wide';          // 'wide' | 'ultra'
+    this.ultraId = null;
+    this.zoom = 1;               // what the user sees on the pills
+    this.hw = 1;                 // zoom applied by the camera itself
+    this.digital = 1;            // extra crop we apply
+    this.panX = 0; this.panY = 0; // digital pan (screen px, before digital zoom) — used by "snap to frame"
+    this.maxZoom = 10;
+    this.wbLocked = false;
+    this.demo = null;            // DemoSource for testing without a camera
+    this._zoomBusy = false; this._zoomNext = null;
+  }
+
+  get mirrored() { return this.facing === 'user'; }
+  get ready() { return this.video.videoWidth > 0 && this.video.readyState >= 2; }
+  get minZoom() { return this.facing === 'environment' && this.ultraId ? 0.5 : 1; }
+  get hasHwZoom() { const z = this.caps.zoom; return !!(z && z.max > z.min); }
+  get hasHwExposure() { const e = this.caps.exposureCompensation; return !!(e && e.max > e.min); }
+  get hasWbLock() { return !!this.caps.whiteBalanceMode?.some(m => m === 'manual' || m === 'single-shot'); }
+
+  async start(facing = this.facing, lens = 'wide') {
+    this.stop();
+    this.facing = facing;
+    let stream;
+    if (this.demo) {
+      stream = await this.demo.stream();
+      lens = 'wide';
+    } else {
+      const video = { width: { ideal: 4032 }, height: { ideal: 3024 }, frameRate: { ideal: 30 } };
+      if (lens === 'ultra' && this.ultraId) video.deviceId = { exact: this.ultraId };
+      else video.facingMode = { ideal: facing };
+      stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+    }
+    this.stream = stream;
+    this.lens = lens;
+    this.track = stream.getVideoTracks()[0];
+    this.caps = this.track?.getCapabilities?.() || {};
+    this.hw = 1; this.wbLocked = false;
+    this.video.srcObject = stream;
+    await this.video.play().catch(() => {});
+    await new Promise(res => {
+      if (this.ready) return res();
+      const on = () => { if (this.ready) { this.video.removeEventListener('loadeddata', on); this.video.removeEventListener('resize', on); res(); } };
+      this.video.addEventListener('loadeddata', on);
+      this.video.addEventListener('resize', on);
+      setTimeout(res, 4000);
+    });
+    if (!this.demo && facing === 'environment' && this.ultraId === null) await this._findLenses();
+  }
+
+  async _findLenses() {
+    try {
+      const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+      const ultra = devs.find(d => /ultra ?wide/i.test(d.label));
+      this.ultraId = ultra ? ultra.deviceId : '';
+    } catch { this.ultraId = ''; }
+  }
+
+  stop() {
+    this.demo?.stop();
+    this.stream?.getTracks().forEach(t => t.stop());
+    this.stream = null; this.track = null;
+    this.video.srcObject = null;
+  }
+
+  // Sets the user-facing zoom. Switches to the ultra-wide device for < 1×,
+  // uses hardware zoom where the track supports it, and crops for the rest.
+  async setZoom(z, { live = false, keepPan = false } = {}) {
+    if (!keepPan) { this.panX = 0; this.panY = 0; }
+    z = clamp(z, this.minZoom, this.maxZoom);
+    const wantUltra = !!(this.ultraId && this.facing === 'environment' && z < 0.95);
+    if (!live && wantUltra !== (this.lens === 'ultra')) {
+      await this.start(this.facing, wantUltra ? 'ultra' : 'wide');
+    }
+    const base = this.lens === 'ultra' ? 0.5 : 1;
+    z = Math.max(z, base);
+    this.zoom = z;
+    const rel = z / base;
+    let hw = 1;
+    if (this.hasHwZoom) {
+      hw = clamp(rel, this.caps.zoom.min, this.caps.zoom.max);
+      if (Math.abs(hw - this.hw) > 0.01) this._applyHwZoom(hw);
+    }
+    this.digital = Math.max(1, rel / (this.hasHwZoom ? hw : 1));
+    return z;
+  }
+
+  // Digital zoom only (no hardware change) — smooth and exact, used for snapping.
+  setDigital(d) {
+    this.digital = clamp(d, 1, 8);
+    this.zoom = (this.lens === 'ultra' ? 0.5 : 1) * (this.hasHwZoom ? this.hw : 1) * this.digital;
+  }
+
+  async _applyHwZoom(hw) {
+    this.hw = hw;
+    if (this._zoomBusy) { this._zoomNext = hw; return; }
+    this._zoomBusy = true;
+    try { await this.track?.applyConstraints({ advanced: [{ zoom: hw }] }); } catch { /* not supported after all */ }
+    this._zoomBusy = false;
+    if (this._zoomNext != null) { const n = this._zoomNext; this._zoomNext = null; this._applyHwZoom(n); }
+  }
+
+  // x, y normalised in the video frame. Returns true if the camera accepted it.
+  async focusAt(x, y) {
+    if (!this.track) return false;
+    const c = this.caps, adv = {};
+    if (SUPPORTED.pointsOfInterest) adv.pointsOfInterest = [{ x, y }];
+    if (c.focusMode?.includes('single-shot')) adv.focusMode = 'single-shot';
+    else if (c.focusMode?.includes('continuous')) adv.focusMode = 'continuous';
+    if (c.exposureMode?.includes('single-shot')) adv.exposureMode = 'single-shot';
+    if (!Object.keys(adv).length) return false;
+    try { await this.track.applyConstraints({ advanced: [adv] }); return true; } catch { return false; }
+  }
+
+  // ev in stops. Returns true when the camera applied it.
+  async setExposure(ev) {
+    if (!this.hasHwExposure) return false;
+    const e = this.caps.exposureCompensation;
+    try { await this.track.applyConstraints({ advanced: [{ exposureCompensation: clamp(ev, e.min, e.max) }] }); return true; } catch { return false; }
+  }
+
+  // Locks white balance at the current colour temperature where supported.
+  async setWbLock(on) {
+    if (!this.hasWbLock) return false;
+    const modes = this.caps.whiteBalanceMode;
+    const adv = on ? { whiteBalanceMode: modes.includes('manual') ? 'manual' : 'single-shot' } : { whiteBalanceMode: 'continuous' };
+    const temp = this.track.getSettings?.().colorTemperature;
+    if (on && temp && this.caps.colorTemperature) adv.colorTemperature = temp;
+    try { await this.track.applyConstraints({ advanced: [adv] }); this.wbLocked = on; return true; } catch { return false; }
+  }
+
+  // Resolves on the next decoded video frame (distinct frames for stacking).
+  nextFrame() {
+    const v = this.video;
+    if (v.requestVideoFrameCallback) return new Promise(r => v.requestVideoFrameCallback(() => r()));
+    return new Promise(r => setTimeout(r, 34));
+  }
+
+  // rect: region in video pixels. Mirrors for the front camera so the saved
+  // photo matches the preview.
+  grab(rect, maxSide = Infinity) {
+    const s = Math.min(1, maxSide / Math.max(rect.w, rect.h));
+    const c = makeCanvas(rect.w * s, rect.h * s);
+    const g = c.getContext('2d');
+    if (this.mirrored) { g.translate(c.width, 0); g.scale(-1, 1); }
+    g.drawImage(this.video, rect.x, rect.y, rect.w, rect.h, 0, 0, c.width, c.height);
+    return c;
+  }
+}
+
+// Fake camera for desktop testing: ?demo=path/to/photo.jpg animates a still
+// with a slow drift so the framing engine has something to track.
+// Test aids: &still=1 (no drift), &dx/&dy (shift, fraction of frame), &ds (scale),
+// &shake=N (N× faster, larger hand-shake, for "fast movement").
+export class DemoSource {
+  constructor(url, { still = false, dx = 0, dy = 0, ds = 1, shake = 0 } = {}) { Object.assign(this, { url, raf: 0, amp: still ? 0 : shake ? 2.5 : 1, speed: shake || 1, dx, dy, ds }); }
+  async stream() {
+    const img = new Image();
+    img.src = this.url;
+    await img.decode();
+    const c = makeCanvas(1080, 1440), g = c.getContext('2d');
+    const t0 = performance.now();
+    const draw = () => {
+      const t = ((performance.now() - t0) / 1000) * this.speed;
+      const s = Math.max(c.width / img.width, c.height / img.height) * (1.12 + 0.05 * this.amp * Math.sin(t * 0.3)) * this.ds;
+      const w = img.width * s, h = img.height * s;
+      g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(img, (c.width - w) / 2 + this.dx * c.width + this.amp * Math.sin(t * 0.4) * 70, (c.height - h) / 2 + this.dy * c.height + this.amp * Math.cos(t * 0.33) * 30, w, h);
+      this.raf = requestAnimationFrame(draw);
+    };
+    draw();
+    return c.captureStream(30);
+  }
+  stop() { cancelAnimationFrame(this.raf); }
+}

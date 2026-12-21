@@ -1,0 +1,1128 @@
+// Lens — app shell + camera screen. Library/editor/render code is loaded on
+// demand (and prefetched when idle) so the camera is up as fast as possible.
+import { $, $$, clamp, icon, toast, store, uid, canvasToBlob, decodeImage, openSheet, shutterSound, primeAudio, makeCanvas, freeCanvas, sleep, onTaps } from './util.js';
+import { Camera, DemoSource } from './camera.js';
+import { Framer } from './framing.js';
+import { MODES, MODE } from './score.js';
+import { POSES, figureSVG, poseMatch } from './poses.js';
+import { initVision, visionStatus, onVisionStatus, call, stopVision, segmentPerson } from './vision.js';
+import { listPhotos, getOriginal, addPhoto, savePhoto, putMask, pack, unpack } from './db.js';
+
+// ============================================================ settings (remembered)
+const RATIOS = { '3:4': 3 / 4, '1:1': 1, '4:5': 4 / 5, '9:16': 9 / 16, '16:9': 16 / 9 };
+const RATIO_KEYS = Object.keys(RATIOS);
+const GRIDS = ['off', 'thirds', 'golden', 'center'];
+const TIMERS = [0, 3, 10];
+const DEFAULTS = { mode: 'auto', ratio: '3:4', grid: 'thirds', timer: 0, burst: false, autoCap: false, level: true, sound: true, hist: false, zebra: false, facing: 'environment', zoom: 1, ev: 0, guide: true, bias: {} };
+const S = Object.fromEntries(Object.entries(DEFAULTS).map(([k, v]) => [k, store.get(k, v)]));
+if (!MODE[S.mode]) S.mode = 'auto';
+S.pose = null;
+const save = k => store.set(k, S[k]);
+
+const video = $('#video'), stage = $('#stage'), vf = $('#viewfinder'), overlay = $('#overlay'), octx = overlay.getContext('2d');
+const cam = new Camera(video);
+cam.facing = S.facing; cam.zoom = S.zoom;
+const framer = new Framer();
+framer.bias = S.bias[S.mode] || null;
+const params = new URLSearchParams(location.search);
+if (params.get('demo')) cam.demo = new DemoSource(params.get('demo'), { still: params.has('still'), dx: +params.get('dx') || 0, dy: +params.get('dy') || 0, ds: +params.get('ds') || 1, shake: +params.get('shake') || 0 });
+
+let F = { x: 0, y: 0, w: 1, h: 1 };   // viewfinder rect in CSS px
+let screen = 'camera';
+let camRunning = false, camStarting = null;
+let softEv = 0, hwEv = 0;             // exposure bias: software (as an edit) or real (camera)
+
+// ============================================================ lazy modules
+let libMod = null, editor = null;
+const api = { show, openEditor, refreshThumb, screen: () => screen };
+// Memoise the promise (not the module) so a prefetch racing a tap can't init twice.
+const lib = () => (libMod ||= import('./library.js').then(m => { m.initLibrary(api); return m; }));
+const renderMod = () => import('./render.js');
+const glMod = () => import('./gl.js');
+
+async function openEditor(rec) {
+  toast('Opening editor…', 4000);
+  const [{ Editor }, img] = await Promise.all([import('./editor.js'), getOriginal(rec.id).then(b => decodeImage(b))]);
+  editor ||= new Editor({
+    onDone: async (r, changed) => {
+      if (changed) {
+        toast('Saving…', 4000);
+        const { makeDerived } = await renderMod();
+        const { preview, thumb } = await makeDerived(r);
+        r.thumb = await pack(thumb);
+        r.editedAt = Date.now();
+        await savePhoto(r, preview);
+        toast('Saved — original kept, re-edit anytime', 1800);
+        refreshThumb();
+      }
+      show('viewer');
+      (await lib()).refreshViewer(r);
+    },
+    onCancel: () => show('viewer'),
+  });
+  show('editor');
+  await editor.open(structuredClone(rec), img);
+  $('#toast').classList.remove('show');
+}
+
+// ============================================================ boot
+$('#flip').innerHTML = icon('flip');
+$('#wb-lock').innerHTML = icon('unlock');
+$('#offline-pill').innerHTML = `${icon('offline')}<span>Offline ready</span>`;
+document.addEventListener('gesturestart', e => e.preventDefault());
+document.addEventListener('dblclick', e => e.preventDefault(), { passive: false });
+addEventListener('resize', () => requestAnimationFrame(layout));
+
+// Ask iOS not to evict photos (home-screen apps are usually granted this).
+navigator.storage?.persist?.().catch(() => {});
+
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  // A new version took over: reload now if we're on the camera, otherwise as
+  // soon as you return to it (never mid-edit).
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) return;
+    if (screen === 'camera') location.reload();
+    else { pendingReload = true; toast('Lens updated — it’ll refresh when you go back to the camera', 3500); }
+  });
+  navigator.serviceWorker.addEventListener('message', ({ data }) => { if (data?.type === 'status') onOfflineStatus(data); });
+  navigator.serviceWorker.startMessages?.();
+  navigator.serviceWorker.ready.then(r => r.active?.postMessage({ type: 'status' }));
+}
+// First open: full-screen check that the offline download finished ("Ready offline ✓"),
+// with the Add to Home Screen steps when opened in a browser tab.
+import('./first-launch.js').then(m => m.firstLaunch()).catch(() => {});
+let offline = { complete: false, version: '' }, pendingReload = false;
+function onOfflineStatus(d) {
+  offline = d;
+  if (d.complete && store.get('offlineShown') !== d.version) {
+    store.set('offlineShown', d.version);
+    const p = $('#offline-pill');
+    p.hidden = false;
+    setTimeout(() => (p.hidden = true), 4500);
+  }
+}
+
+// ============================================================ layout
+function layout() {
+  const CW = stage.clientWidth, CH = stage.clientHeight;
+  const safeT = safeTop();
+  const ctrlH = $('#controls').offsetHeight;
+  const R = RATIOS[S.ratio];
+  const region = S.ratio === '9:16'
+    ? { x: 0, y: 0, w: CW, h: CH }
+    : { x: 0, y: Math.max(safeT, 20) + 8, w: CW, h: CH - ctrlH - Math.max(safeT, 20) - 8 };
+  let fw = region.w, fh = fw / R;
+  if (fh > region.h) { fh = region.h; fw = fh * R; }
+  F = { x: (CW - fw) / 2, y: region.y + (region.h - fh) / 2, w: fw, h: fh };
+  Object.assign(vf.style, { left: `${F.x}px`, top: `${F.y}px`, width: `${F.w}px`, height: `${F.h}px` });
+  vf.style.boxShadow = S.ratio === '9:16' ? 'none' : '';
+  const dpr = Math.min(devicePixelRatio || 1, 3);
+  overlay.width = Math.round(CW * dpr); overlay.height = Math.round(CH * dpr);
+  octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const topY = Math.max(F.y, safeT) + 12;
+  $('#hint').style.top = `${topY}px`;
+  $('#pose-match').style.top = `${topY + 44}px`;
+  Object.assign($('#ev-badge').style, { top: `${topY}px`, right: `${CW - F.x - F.w + 12}px` });
+  Object.assign($('#hist').style, { top: `${topY + 84}px`, left: `${F.x + 10}px` });
+  Object.assign($('#offline-pill').style, { top: `${topY}px`, left: `${F.x + 10}px` });
+  const zoomY = Math.min(F.y + F.h, CH - ctrlH) - 58;
+  $('#zoom-pills').style.top = `${zoomY}px`;
+  // framing tools sit bottom-right, in easy reach of the right thumb
+  Object.assign($('#frame-tools').style, { top: `${zoomY - 58}px`, right: `${CW - F.x - F.w + 10}px` });
+  $('#pose-picker').style.bottom = `${ctrlH}px`;
+  zebraCanvas = null;
+  drawGrid();
+  applyVideoTransform();
+}
+
+// env(safe-area-inset-top) can't be read from a custom property, so measure it.
+let probe;
+function safeTop() {
+  if (!probe) {
+    probe = document.createElement('div');
+    probe.style.cssText = 'position:fixed;top:0;left:0;width:0;visibility:hidden;pointer-events:none;height:env(safe-area-inset-top,0px)';
+    document.body.append(probe);
+  }
+  return probe.offsetHeight;
+}
+
+function drawGrid() {
+  const L = (x1, y1, x2, y2) => `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`;
+  let s = '';
+  if (S.grid === 'thirds') s = L(33.33, 0, 33.33, 100) + L(66.67, 0, 66.67, 100) + L(0, 33.33, 100, 33.33) + L(0, 66.67, 100, 66.67);
+  else if (S.grid === 'golden') { const a = 38.2, b = 61.8; s = L(a, 0, a, 100) + L(b, 0, b, 100) + L(0, a, 100, a) + L(0, b, 100, b); }
+  else if (S.grid === 'center') s = L(50, 0, 50, 100) + L(0, 50, 100, 50) + L(47, 50, 53, 50);
+  $('#grid').innerHTML = s;
+}
+
+function applyVideoTransform() {
+  // pan is in screen px before digital zoom; the mirror flips first, so pan stays screen-oriented
+  video.style.transform = `translate(-50%, -50%) scale(${cam.digital}) translate(${cam.panX}px, ${cam.panY}px)${cam.mirrored ? ' scaleX(-1)' : ''}`;
+  video.style.filter = softEv ? `brightness(${Math.pow(2, softEv).toFixed(3)})` : '';
+}
+
+// screen ↔ video pixel mapping (object-fit: cover + digital zoom + pan + mirror).
+// A view state { dz, px, py } can be passed to map for a zoom other than the live one.
+function vgeom(v = { dz: cam.digital, px: cam.panX, py: cam.panY }) {
+  const CW = stage.clientWidth, CH = stage.clientHeight, VW = video.videoWidth, VH = video.videoHeight;
+  const s0 = Math.max(CW / VW, CH / VH);
+  return { CW, CH, VW, VH, s0, dz: v.dz, px: v.px, py: v.py, s: s0 * v.dz, m: cam.mirrored ? -1 : 1 };
+}
+function screenToVideo(X, Y, g = vgeom()) { return [g.VW / 2 + (g.m * ((X - g.CW / 2) / g.dz - g.px)) / g.s0, g.VH / 2 + ((Y - g.CH / 2) / g.dz - g.py) / g.s0]; }
+function videoToScreen(x, y, g = vgeom()) { return [g.CW / 2 + g.dz * (g.m * (x - g.VW / 2) * g.s0 + g.px), g.CH / 2 + g.dz * ((y - g.VH / 2) * g.s0 + g.py)]; }
+// Keep a digital pan inside the camera's picture for zoom dz.
+function clampPan(dz, px, py) {
+  const g = vgeom({ dz, px, py }), hx = (g.VW * g.s0) / 2, hy = (g.VH * g.s0) / 2;
+  const lo = (a, h) => a / dz - h;
+  return [
+    clamp(px, lo(F.x + F.w - g.CW / 2, hx), (F.x - g.CW / 2) / dz + hx),
+    clamp(py, lo(F.y + F.h - g.CH / 2, hy), (F.y - g.CH / 2) / dz + hy),
+  ];
+}
+// Screen = centre + Z·content + dig·pan (Z = total zoom, dig = digital part).
+const viewState = () => ({ Z: cam.zoom, dig: cam.digital, px: cam.panX, py: cam.panY });
+// Box in view units under view state a → same content under view state b.
+function remapBox(box, a, b) {
+  const CW = stage.clientWidth, CH = stage.clientHeight;
+  const toC = (X, Y) => [(X - CW / 2 - a.dig * a.px) / a.Z, (Y - CH / 2 - a.dig * a.py) / a.Z];
+  const toS = (cx, cy) => [CW / 2 + b.Z * cx + b.dig * b.px, CH / 2 + b.Z * cy + b.dig * b.py];
+  const [c0x, c0y] = toC(F.x + box.x * F.h, F.y + box.y * F.h), [c1x, c1y] = toC(F.x + (box.x + box.w) * F.h, F.y + (box.y + box.h) * F.h);
+  const [x0, y0] = toS(c0x, c0y), [x1, y1] = toS(c1x, c1y);
+  return { x: (x0 - F.x) / F.h, y: (y0 - F.y) / F.h, w: (x1 - x0) / F.h, h: (y1 - y0) / F.h };
+}
+// Runs fn (which changes zoom/pan) and keeps every framing box on the same content.
+function changeView(fn) {
+  const a = viewState();
+  fn();
+  const b = viewState();
+  if (a.Z !== b.Z || a.px !== b.px || a.py !== b.py) { framer.remap(box => remapBox(box, a, b)); result = null; lastSend = 0; }
+}
+function captureRect(v) {
+  const g = vgeom(v);
+  const [ax, ay] = screenToVideo(F.x, F.y, g), [bx, by] = screenToVideo(F.x + F.w, F.y + F.h, g);
+  const x = clamp(Math.min(ax, bx), 0, g.VW), y = clamp(Math.min(ay, by), 0, g.VH);
+  return { x, y, w: Math.min(Math.abs(bx - ax), g.VW - x), h: Math.min(Math.abs(by - ay), g.VH - y) };
+}
+
+// ============================================================ camera lifecycle
+async function startCamera(facing = cam.facing) {
+  if (camStarting) return camStarting;
+  camStarting = (async () => {
+    try {
+      if (!cam.demo && !navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error('nomedia'), { name: window.isSecureContext ? 'NotFoundError' : 'InsecureError' });
+      await cam.start(facing, cam.zoom < 1 && facing === 'environment' ? 'ultra' : 'wide');
+      await cam.setZoom(facing === 'user' ? Math.max(1, cam.zoom) : cam.zoom);
+      snapBase = null; syncFrameTools();
+      camRunning = true;
+      S.facing = facing; save('facing');
+      $('#start').hidden = true;
+      video.classList.toggle('mirror', cam.mirrored);
+      renderZoomPills();
+      layout();
+      if (S.ev) setEv(S.ev, false);
+      syncEvRow();
+      if (wantsVision()) initVision();
+    } catch (e) {
+      camRunning = false;
+      showStart(e);
+    } finally {
+      camStarting = null;
+    }
+  })();
+  return camStarting;
+}
+function stopCamera() { cam.stop(); camRunning = false; framer.reset(); zebraMask = null; }
+
+function showStart(e) {
+  const msg = {
+    NotAllowedError: 'Camera access was blocked. Allow it when asked, or in Settings › Safari › Camera.',
+    NotFoundError: 'No camera was found on this device.',
+    NotReadableError: 'The camera is busy in another app. Close it and try again.',
+    InsecureError: 'Lens needs to be opened over HTTPS to use the camera.',
+  }[e?.name] || 'Camera access is needed to take photos.';
+  $('#start-msg').textContent = msg;
+  $('#start').hidden = false;
+}
+$('#start-btn').onclick = () => { primeAudio(); enableMotion(); startCamera(); };
+$('#start-lib').onclick = async () => (await lib()).openLibrary();
+
+// Backgrounding: release the camera immediately, cancel timers, resume cleanly.
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    hiddenAt = Date.now();
+    if (counting) counting.cancel = true;
+    if (camRunning) stopCamera();
+  } else {
+    // Long background stints: iOS may have reclaimed the worker's GPU contexts.
+    if (Date.now() - hiddenAt > 120000) stopVision();
+    if (screen === 'camera') startCamera();
+  }
+});
+addEventListener('pagehide', () => stopCamera());
+
+// First tap: unlock audio + ask for motion permission. On touch, iOS only
+// counts pointerup/touchend as a user gesture, not pointerdown.
+addEventListener('pointerup', () => { primeAudio(); if (S.level) enableMotion(); }, { once: true, capture: true });
+
+// ============================================================ modes
+function renderModes() {
+  const strip = $('#modes');
+  strip.replaceChildren(...MODES.filter(m => !m.hidden).map(m => {
+    const b = document.createElement('button');
+    b.textContent = m.label; b.dataset.mode = m.id;
+    b.className = m.id === S.mode ? 'on' : '';
+    b.onclick = () => setMode(m.id);
+    return b;
+  }));
+  requestAnimationFrame(() => $('#modes .on')?.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' }));
+}
+function setMode(id) {
+  if (id === S.mode) return;
+  S.mode = id; save('mode');
+  framer.reset(); framer.bias = S.bias[id] || null;
+  renderModes(); syncChips();
+  if (wantsVision()) initVision();
+  if (id === 'night') toast('Night: hold still — 6 frames are stacked to cut noise', 2500);
+}
+function stepMode(d) {
+  const shown = MODES.filter(m => !m.hidden), i = shown.findIndex(m => m.id === S.mode);
+  setMode(shown[clamp(i + d, 0, shown.length - 1)].id);
+}
+const framingOn = () => MODE[S.mode].framing !== false;
+const guideOn = () => framingOn() && S.guide;
+const wantsVision = () => guideOn() || !!S.pose || S.hist || S.zebra;
+
+// ============================================================ chips
+function syncChips() {
+  $('#c-ratio').textContent = S.ratio;
+  const gridLabel = { off: '', thirds: '⅓', golden: 'φ', center: '+' }[S.grid];
+  $('#c-grid').innerHTML = icon('grid') + (gridLabel ? `<span class="sub">${gridLabel}</span>` : '');
+  $('#c-grid').classList.toggle('on', S.grid !== 'off');
+  $('#c-timer').innerHTML = icon('timer') + (S.timer ? `<span class="sub">${S.timer}s</span>` : '');
+  $('#c-timer').classList.toggle('on', !!S.timer);
+  $('#c-burst').innerHTML = icon('burst');
+  $('#c-burst').classList.toggle('on', S.burst);
+  $('#c-auto').innerHTML = icon('bolt') + '<span class="sub">A</span>';
+  $('#c-auto').classList.toggle('on', S.autoCap);
+  $('#c-auto').classList.toggle('off', !guideOn());
+  $('#c-ev').innerHTML = icon('sun') + (Math.abs(curEv()) >= 0.05 ? `<span class="sub">${curEv() > 0 ? '+' : ''}${curEv().toFixed(1)}</span>` : '');
+  $('#c-ev').classList.toggle('on', !$('#ev-row').hidden || Math.abs(curEv()) >= 0.05);
+  $('#c-pose').innerHTML = icon('pose');
+  $('#c-pose').classList.toggle('on', !!S.pose || !$('#pose-picker').hidden);
+  $('#c-more').innerHTML = icon('more');
+  const sh = $('#shutter');
+  sh.classList.toggle('burst', S.burst && S.mode !== 'night');
+  sh.classList.toggle('timer', !!S.timer && !S.burst);
+  sh.classList.toggle('night', S.mode === 'night');
+  sh.setAttribute('aria-label', S.mode === 'night' ? 'Take night photo' : S.burst ? 'Take burst — hold for more' : S.timer ? `Take photo in ${S.timer} seconds` : 'Take photo');
+}
+const cycle = (arr, v) => arr[(arr.indexOf(v) + 1) % arr.length];
+$('#c-ratio').onclick = () => { S.ratio = cycle(RATIO_KEYS, S.ratio); save('ratio'); syncChips(); layout(); framer.reset(); };
+$('#c-grid').onclick = () => { S.grid = cycle(GRIDS, S.grid); save('grid'); syncChips(); drawGrid(); toast(`Grid: ${S.grid === 'off' ? 'off' : S.grid === 'golden' ? 'golden ratio' : S.grid}`, 1200); };
+$('#c-timer').onclick = () => { S.timer = cycle(TIMERS, S.timer); save('timer'); syncChips(); toast(S.timer ? `Timer: ${S.timer}s` : 'Timer off', 1200); };
+$('#c-burst').onclick = () => { S.burst = !S.burst; save('burst'); syncChips(); toast(S.burst ? 'Burst on — tap for 5, hold for more. Lens picks the best.' : 'Burst off', 1800); };
+$('#c-auto').onclick = () => {
+  if (!guideOn()) { toast(framingOn() ? 'Turn the framing guide on to use auto-capture' : 'Auto-capture works in the framing modes (Auto, Portrait, Group…)', 2500); return; }
+  S.autoCap = !S.autoCap; save('autoCap'); syncChips();
+  toast(S.autoCap ? 'Auto-capture: shoots when the box turns green and you hold still' : 'Auto-capture off', 2400);
+};
+$('#c-ev').onclick = () => { $('#ev-row').hidden = !$('#ev-row').hidden; syncEvRow(); syncChips(); requestAnimationFrame(layout); };
+$('#c-pose').onclick = () => {
+  const p = $('#pose-picker');
+  p.hidden = !p.hidden;
+  syncChips();
+  if (!p.hidden) initVision();
+};
+$('#c-more').onclick = () => openSettings();
+
+// ============================================================ pose guides
+function renderPosePicker() {
+  const p = $('#pose-picker');
+  p.replaceChildren();
+  for (const pose of [{ id: null, name: 'None' }, ...POSES]) {
+    const b = document.createElement('button');
+    b.className = S.pose === pose.id ? 'on' : '';
+    b.innerHTML = (pose.id ? figureSVG(pose) : icon('close')) + `<span>${pose.name}</span>`;
+    b.onclick = () => {
+      S.pose = pose.id;
+      $('#pose-ghost').innerHTML = pose.id ? figureSVG(pose) : '';
+      $('#pose-match').hidden = true;
+      renderPosePicker();
+      syncChips();
+    };
+    p.append(b);
+  }
+}
+
+// ============================================================ zoom
+function zoomLevels() {
+  if (cam.facing === 'user') return [1, 2];
+  return cam.minZoom < 1 ? [0.5, 1, 2, 3] : [1, 2, 3];
+}
+const fmtZ = z => (z < 1 ? '.' + Math.round(z * 10) : Number.isInteger(+z.toFixed(1)) ? String(Math.round(z)) : z.toFixed(1));
+function renderZoomPills() {
+  const levels = zoomLevels();
+  let active = levels[0];
+  for (const L of levels) if (cam.zoom >= L - 0.04) active = L;
+  $('#zoom-pills').replaceChildren(...levels.map(L => {
+    const b = document.createElement('button');
+    const on = L === active;
+    b.className = on ? 'on' : '';
+    b.textContent = on ? `${fmtZ(cam.zoom)}×` : fmtZ(L);
+    b.setAttribute('aria-label', `Zoom ${L}×`);
+    b.onclick = async () => {
+      const a = viewState();
+      await cam.setZoom(L); snapBase = null;
+      const v = viewState();
+      framer.remap(box => remapBox(box, a, v)); result = null; lastSend = 0;
+      S.zoom = cam.zoom; save('zoom'); renderZoomPills(); applyVideoTransform(); syncFrameTools();
+    };
+    return b;
+  }));
+}
+
+// ============================================================ exposure + white balance
+const curEv = () => (cam.hasHwExposure ? hwEv : softEv);
+async function setEv(ev, persist = true) {
+  ev = Math.round(clamp(ev, -2, 2) * 10) / 10;
+  if (cam.hasHwExposure && (await cam.setExposure(ev))) { hwEv = ev; softEv = 0; }
+  else { softEv = ev; hwEv = 0; }
+  if (persist) { S.ev = ev; save('ev'); }
+  $('.sun', $('#focus-ring')).style.transform = `translateY(${-ev * 14}px)`;
+  const badge = $('#ev-badge');
+  badge.hidden = Math.abs(ev) < 0.05;
+  badge.textContent = `☀ ${ev > 0 ? '+' : ''}${ev.toFixed(1)}`;
+  const r = $('#ev-range'); if (+r.value !== ev) r.value = ev;
+  $('#ev-val').textContent = `${ev > 0 ? '+' : ''}${ev.toFixed(1)}`;
+  applyVideoTransform();
+  syncChips();
+}
+$('#ev-badge').onclick = () => setEv(0);
+$('#ev-range').oninput = e => setEv(+e.target.value);
+onTaps($('#ev-val'), { double: () => setEv(0) });
+function syncEvRow() {
+  $('#ev-note').textContent = cam.hasHwExposure ? 'Camera exposure' : 'Applied as an edit';
+  const wb = $('#wb-lock');
+  wb.hidden = !cam.hasWbLock;
+  wb.classList.toggle('on', cam.wbLocked);
+  wb.innerHTML = icon(cam.wbLocked ? 'lock' : 'unlock') + '<span>WB</span>';
+}
+$('#wb-lock').onclick = async () => {
+  const ok = await cam.setWbLock(!cam.wbLocked);
+  toast(ok ? (cam.wbLocked ? 'White balance locked' : 'White balance auto') : 'This camera doesn’t allow white-balance lock', 1600);
+  syncEvRow();
+};
+
+// ============================================================ gestures: tap-focus, double-tap flip, EV drag, pinch, swipe modes
+// Two fingers inside the framing box resize/move the box (Lens remembers it);
+// anywhere else they zoom the camera.
+const pts = new Map();
+let pinch = null, boxPinch = null, tap = null, evDrag = null, swipe = null, ringTimer = 0, lastTapAt = 0, lastTapXY = [0, 0];
+const local = e => { const r = stage.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+function boxRect(pad = 0) {
+  const b = framer.shown;
+  if (!b || !guideOn()) return null;
+  return { x: F.x + b.x * F.h - pad, y: F.y + b.y * F.h - pad, w: b.w * F.h + 2 * pad, h: b.h * F.h + 2 * pad };
+}
+const inRect = (r, p) => !!r && p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+stage.addEventListener('pointerdown', e => {
+  if (e.target.closest('button')) return;
+  stage.setPointerCapture(e.pointerId);
+  pts.set(e.pointerId, local(e));
+  if (pts.size === 2) {
+    const [a, b] = [...pts.values()], r = boxRect(28);
+    const d = Math.hypot(a.x - b.x, a.y - b.y), m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    if (r && inRect(r, a) && inRect(r, b) && !snapAnim) {
+      const box = { ...(framer.shown) };
+      boxPinch = { d, m, box };
+      framer.manual = { x: box.x, y: box.y, w: box.w, h: box.h };
+    } else pinch = { d, z: cam.zoom };
+    tap = evDrag = swipe = null;
+  } else if (pts.size === 1) {
+    const p = local(e);
+    tap = { ...p, t: performance.now() };
+    swipe = { ...p, t: performance.now() };
+    if (!$('#focus-ring').hidden) evDrag = { y: p.y, ev: curEv() };
+  }
+});
+stage.addEventListener('pointermove', e => {
+  if (!pts.has(e.pointerId)) return;
+  const p = local(e);
+  pts.set(e.pointerId, p);
+  if (boxPinch && pts.size >= 2) {
+    const [a, b] = [...pts.values()], B = boxPinch.box;
+    const k = Math.hypot(a.x - b.x, a.y - b.y) / boxPinch.d;
+    const h = clamp(B.h * k, 0.25, 1.3), w = h * (B.w / B.h);
+    const cx = B.x + B.w / 2 + ((a.x + b.x) / 2 - boxPinch.m.x) / F.h, cy = B.y + B.h / 2 + ((a.y + b.y) / 2 - boxPinch.m.y) / F.h;
+    framer.manual = { x: cx - w / 2, y: cy - h / 2, w, h };
+    return;
+  }
+  if (pinch && pts.size >= 2) {
+    const [a, b] = [...pts.values()];
+    const z = clamp(pinch.z * (Math.hypot(a.x - b.x, a.y - b.y) / pinch.d), cam.lens === 'ultra' ? 0.5 : 1, cam.maxZoom);
+    changeView(() => { cam.setZoom(z, { live: true, keepPan: true }); [cam.panX, cam.panY] = clampPan(cam.digital, cam.panX, cam.panY); });
+    applyVideoTransform(); renderZoomPills();
+    return;
+  }
+  if (tap && Math.hypot(p.x - tap.x, p.y - tap.y) > 10) tap = null;
+  if (evDrag && Math.abs(p.y - evDrag.y) > 6 && Math.abs(p.y - evDrag.y) > Math.abs(p.x - swipe.x)) {
+    clearTimeout(ringTimer);
+    swipe = null;
+    setEv(evDrag.ev - (p.y - evDrag.y) / 120, false);
+  }
+});
+const endPointer = async e => {
+  pts.delete(e.pointerId);
+  if (boxPinch && pts.size < 2) {
+    const adj = framer.manual;
+    framer.manual = null; boxPinch = null;
+    if (adj) {
+      framer.target = { ...adj };
+      const bias = framer.learnBias(adj);
+      if (bias) { S.bias = { ...S.bias, [S.mode]: bias }; save('bias'); toast('Got it — Lens will frame like this. Double-tap the box to reset.', 2600); }
+    }
+    return;
+  }
+  if (pinch && pts.size < 2) {
+    pinch = null;
+    const before = viewState();
+    await cam.setZoom(cam.zoom, { keepPan: true }); // may switch lens once the pinch ends
+    [cam.panX, cam.panY] = clampPan(cam.digital, cam.panX, cam.panY);
+    framer.remap(box => remapBox(box, before, viewState()));
+    if (!snapBase) { S.zoom = cam.zoom; save('zoom'); }
+    renderZoomPills(); applyVideoTransform();
+    return;
+  }
+  if (evDrag) { evDrag = null; S.ev = curEv(); save('ev'); ringTimer = setTimeout(() => ($('#focus-ring').hidden = true), 2500); }
+  const p = local(e);
+  // horizontal swipe → change mode
+  if (swipe && e.type === 'pointerup') {
+    const dx = p.x - swipe.x, dy = p.y - swipe.y;
+    if (Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(dy) && performance.now() - swipe.t < 700) { stepMode(dx < 0 ? 1 : -1); tap = null; }
+  }
+  swipe = null;
+  if (tap && e.type === 'pointerup' && performance.now() - tap.t < 350) {
+    const now = performance.now();
+    if (now - lastTapAt < 300 && Math.hypot(tap.x - lastTapXY[0], tap.y - lastTapXY[1]) < 50) {
+      lastTapAt = 0; $('#focus-ring').hidden = true;
+      // double-tap the box: forget your framing adjustment; elsewhere: flip camera
+      if (framer.bias && inRect(boxRect(20), tap)) {
+        framer.bias = null; S.bias = { ...S.bias, [S.mode]: null }; save('bias');
+        toast('Framing back to automatic', 1500); lastSend = 0;
+      } else flipCamera();
+    } else { lastTapAt = now; lastTapXY = [tap.x, tap.y]; focusAt(tap.x, tap.y); }
+  }
+  tap = null;
+};
+stage.addEventListener('pointerup', endPointer);
+stage.addEventListener('pointercancel', endPointer);
+
+// ============================================================ framing tools: guide toggle + snap
+let ftKey = '';
+function syncFrameTools() {
+  const g = $('#guide-btn'), sn = $('#snap-btn');
+  const on = guideOn();
+  const canSnap = on && !!framer.target && !framer.aligned && !framer.manual && !snapAnim;
+  const undo = !!snapBase && !canSnap && !snapAnim;
+  const key = `${framingOn()}|${on}|${canSnap}|${undo}|${!!snapAnim}`;
+  if (key === ftKey) return;
+  ftKey = key;
+  $('#frame-tools').hidden = !framingOn();
+  g.classList.toggle('on', on);
+  g.innerHTML = icon(on ? 'guide' : 'guideOff');
+  g.setAttribute('aria-pressed', String(on));
+  g.setAttribute('aria-label', on ? 'Hide framing guide' : 'Show framing guide');
+  sn.classList.toggle('hide', !on || (!canSnap && !undo && !snapAnim));
+  sn.classList.toggle('undo', undo);
+  sn.innerHTML = icon(undo ? 'unsnap' : 'snap');
+  sn.setAttribute('aria-label', undo ? 'Back to your framing' : 'Snap to frame');
+}
+$('#guide-btn').onclick = () => {
+  S.guide = !S.guide; save('guide');
+  if (S.guide) { lastSend = 0; initVision(); }
+  hintKey = '-'; syncFrameTools(); syncChips();
+  toast(S.guide ? 'Framing guide on' : 'Framing guide hidden — tap the same button to bring it back', 1800);
+};
+$('#snap-btn').onclick = () => { if ($('#snap-btn').classList.contains('undo')) unsnap(); else snapToFrame(); };
+
+// ============================================================ snap to frame
+// Zooms (digitally, with pan) so the viewfinder shows exactly the suggested box.
+// The pre-snap view is kept: captures store it as the original + the snap as a crop.
+let snapBase = null, snapAnim = 0;
+function snapToFrame() {
+  const t = framer.target;
+  if (!t || !guideOn() || !cam.ready) return;
+  const CW = stage.clientWidth, CH = stage.clientHeight;
+  const from = { dz: cam.digital, px: cam.panX, py: cam.panY };
+  const B = { x: F.x + t.x * F.h, y: F.y + t.y * F.h, w: t.w * F.h, h: t.h * F.h };
+  const want = (from.dz * F.h) / B.h;
+  const dz1 = clamp(want, 1, 6);
+  const dcx = (B.x + B.w / 2 - CW / 2) / from.dz - from.px, dcy = (B.y + B.h / 2 - CH / 2) / from.dz - from.py;
+  const [px1, py1] = clampPan(dz1, (F.x + F.w / 2 - CW / 2) / dz1 - dcx, (F.y + F.h / 2 - CH / 2) / dz1 - dcy);
+  if (!snapBase) snapBase = from;
+  animateView(from, { dz: dz1, px: px1, py: py1 });
+  if (want < 0.98) toast('Step back a little — that frame is wider than the camera sees', 2400);
+  else if (want > 6.05) toast('Step closer — that frame needs more than 6× zoom', 2400);
+}
+function unsnap() {
+  if (!snapBase) return;
+  const base = snapBase;
+  animateView(viewState2(), base, () => { snapBase = null; syncFrameTools(); });
+}
+const viewState2 = () => ({ dz: cam.digital, px: cam.panX, py: cam.panY });
+function animateView(from, to, done) {
+  cancelAnimationFrame(snapAnim);
+  const t0 = performance.now(), D = 260;
+  let prev = viewState();
+  result = null;
+  const step = now => {
+    const k = Math.min(1, (now - t0) / D), e = 1 - Math.pow(1 - k, 3);
+    cam.setDigital(from.dz * Math.pow(to.dz / from.dz, e));
+    cam.panX = from.px + (to.px - from.px) * e; cam.panY = from.py + (to.py - from.py) * e;
+    const cur = viewState();
+    framer.remap(box => remapBox(box, prev, cur)); prev = cur;
+    applyVideoTransform(); renderZoomPills();
+    if (k < 1) { snapAnim = requestAnimationFrame(step); return; }
+    snapAnim = 0; lastSend = 0;
+    syncFrameTools(); done?.();
+  };
+  snapAnim = requestAnimationFrame(step);
+}
+
+async function focusAt(X, Y) {
+  const r = stage.getBoundingClientRect();
+  X -= r.left; Y -= r.top;
+  if (X < F.x || X > F.x + F.w || Y < F.y || Y > F.y + F.h || !camRunning) return;
+  const ring = $('#focus-ring');
+  ring.hidden = true; void ring.offsetWidth;
+  Object.assign(ring.style, { left: `${X}px`, top: `${Y}px` });
+  ring.hidden = false;
+  $('.sun', ring).style.transform = `translateY(${-curEv() * 14}px)`;
+  clearTimeout(ringTimer);
+  ringTimer = setTimeout(() => (ring.hidden = true), 2500);
+  const [vx, vy] = screenToVideo(X, Y);
+  await cam.focusAt(clamp(vx / video.videoWidth, 0, 1), clamp(vy / video.videoHeight, 0, 1));
+}
+
+// ============================================================ motion: level + "is the phone moving?"
+let motionOn = false, roll = 0, rollRaf = 0, wasFlat = false, levelKnown = false, lastMoveAt = 0, lastFastAt = 0;
+async function enableMotion() {
+  if (motionOn || !('DeviceMotionEvent' in window)) return;
+  try {
+    if (typeof DeviceMotionEvent.requestPermission === 'function' && (await DeviceMotionEvent.requestPermission()) !== 'granted') { toast('Motion access denied — the level can’t show', 2500); return; }
+  } catch { return; }
+  motionOn = true;
+  addEventListener('devicemotion', onMotion);
+}
+function onMotion(e) {
+  const rr = e.rotationRate;
+  const spin = rr ? Math.hypot(rr.alpha || 0, rr.beta || 0, rr.gamma || 0) : 0;
+  if (spin > 18) lastMoveAt = performance.now();
+  if (spin > 70) lastFastAt = performance.now();
+  const g = e.accelerationIncludingGravity;
+  if (!g || g.x == null) return;
+  const mag = Math.hypot(g.x, g.y, g.z) || 1;
+  const facingDown = Math.abs(g.z) / mag > 0.8;
+  // iOS and the spec disagree on gravity's sign; folding into ±90° makes both agree.
+  let a = (Math.atan2(g.x, g.y) * 180) / Math.PI;
+  if (a > 90) a -= 180; else if (a < -90) a += 180;
+  roll += (a - roll) * 0.25;
+  levelKnown = !facingDown;
+  if (rollRaf || !S.level) return;
+  rollRaf = requestAnimationFrame(() => {
+    rollRaf = 0;
+    const lv = $('#level');
+    lv.hidden = facingDown || Math.abs(roll) > 40 || screen !== 'camera';
+    const flat = Math.abs(roll) < 1;
+    lv.classList.toggle('flat', flat);
+    $('.bar', lv).style.transform = `rotate(${flat ? 0 : roll}deg)`;
+    if (flat && !wasFlat) navigator.vibrate?.(8);
+    wasFlat = flat;
+  });
+}
+
+// ============================================================ analysis loop (worker) + overlay (main, 60 fps)
+let lastT = performance.now(), lastSend = 0, busy = false, result = null, vErrors = 0, zebraMask = null, zebraCanvas = null, hintKey = '', lastLuma = 128;
+const anaCanvas = makeCanvas(2, 2), anaCtx = anaCanvas.getContext('2d');
+
+// Adaptive rate: fast while the phone (or scene) moves, slow when still.
+function analysisInterval(now) {
+  const moving = now - lastMoveAt < 800;
+  if (moving) return 70;
+  if (now - lastMoveAt > 2500) return framingOn() || S.pose ? 400 : 500;
+  return 160;
+}
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  const dt = Math.min(0.1, (now - lastT) / 1000);
+  lastT = now;
+  if (screen !== 'camera' || !camRunning || !cam.ready) return;
+  if (!busy && !snapAnim && visionStatus() === 'ready' && wantsVision() && now - lastSend > analysisInterval(now)) sendFrame(now);
+  framer.step(dt, now, { roll, levelKnown, zoom: cam.zoom, moving: now - lastFastAt < 450, dark: lastLuma < 14 });
+  drawOverlay(now);
+  updateHint();
+  updatePoseMatch();
+  autoCapture(now);
+  syncFrameTools();
+}
+
+async function sendFrame(now) {
+  busy = true; lastSend = now;
+  try {
+    const g = vgeom(), m = 0.18;
+    // viewfinder + margin (so the scorer can suggest "step left")
+    const E0 = { x: F.x - F.w * m, y: F.y - F.h * m, w: F.w * (1 + 2 * m), h: F.h * (1 + 2 * m) };
+    const [ax, ay] = screenToVideo(E0.x, E0.y, g), [bx, by] = screenToVideo(E0.x + E0.w, E0.y + E0.h, g);
+    const vx0 = clamp(Math.min(ax, bx), 0, g.VW), vx1 = clamp(Math.max(ax, bx), 0, g.VW), vy0 = clamp(Math.min(ay, by), 0, g.VH), vy1 = clamp(Math.max(ay, by), 0, g.VH);
+    const [sx0, sy0] = videoToScreen(cam.mirrored ? vx1 : vx0, vy0, g), [sx1, sy1] = videoToScreen(cam.mirrored ? vx0 : vx1, vy1, g);
+    const E = { x: Math.min(sx0, sx1), y: Math.min(sy0, sy1), w: Math.abs(sx1 - sx0), h: Math.abs(sy1 - sy0) };
+    const vw = vx1 - vx0, vh = vy1 - vy0, s = Math.min(1, 480 / Math.max(vw, vh));
+    const w = Math.max(16, Math.round(vw * s)), h = Math.max(16, Math.round(vh * s));
+    if (anaCanvas.width !== w || anaCanvas.height !== h) { anaCanvas.width = w; anaCanvas.height = h; }
+    anaCtx.setTransform(1, 0, 0, 1, 0, 0);
+    if (cam.mirrored) { anaCtx.translate(w, 0); anaCtx.scale(-1, 1); }
+    anaCtx.drawImage(video, vx0, vy0, vw, vh, 0, 0, w, h);
+    const bmp = await createImageBitmap(anaCanvas);
+    const vfr = { x: (F.x - E.x) / E.w, y: (F.y - E.y) / E.h, w: F.w / E.w, h: F.h / E.h };
+    const want = { framing: guideOn(), pose: !!S.pose, hist: S.hist, zebra: S.zebra };
+    const view0 = viewState();
+    const res = await call('frame', { bmp, vf: vfr, mode: S.mode, prev: framer.raw, want }, [bmp]);
+    vErrors = 0;
+    const t = performance.now();
+    if (res.motion > 7) lastMoveAt = t;
+    if (res.motion > 16) lastFastAt = t;
+    lastLuma = res.luma ?? 128;
+    // ignore results computed for a view that has since changed (zoom/snap)
+    const v = viewState();
+    if (!snapAnim && v.Z === view0.Z && v.px === view0.px && v.py === view0.py) {
+      result = res;
+      if (guideOn()) framer.update(res, F.w / F.h, t, { moving: t - lastFastAt < 450 });
+    }
+    if (res.hist) drawHistogram(res.hist, res.clipHi);
+    zebraMask = res.zebra ? zebraFrom(res.zebra) : null;
+  } catch {
+    // A broken worker (e.g. GPU context lost after backgrounding) → restart it.
+    if (++vErrors >= 3) { vErrors = 0; stopVision(); initVision(); }
+  } finally { busy = false; }
+}
+
+function roundRectPath(g, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+}
+const mixHex = (a, b, t) => '#' + [0, 2, 4].map(i => Math.round(parseInt(a.slice(1 + i, 3 + i), 16) * (1 - t) + parseInt(b.slice(1 + i, 3 + i), 16) * t).toString(16).padStart(2, '0')).join('');
+
+// Thin rounded box with a soft glow, the rest of the viewfinder gently dimmed.
+// It eases to the viewfinder edge and turns green (with a slow pulse) when aligned.
+function drawOverlay(now) {
+  const W = stage.clientWidth, H = stage.clientHeight;
+  octx.clearRect(0, 0, W, H);
+  if (S.zebra && zebraMask) drawZebras();
+  const b = framer.shown;
+  if (!guideOn() || !b) return;
+  const t = framer.alignT, e = t * t * (3 - 2 * t);
+  const lerp = (p, q) => p + (q - p) * e;
+  const x = lerp(F.x + b.x * F.h, F.x + 6), y = lerp(F.y + b.y * F.h, F.y + 6);
+  const w = lerp(b.w * F.h, F.w - 12), h = lerp(b.h * F.h, F.h - 12);
+  const col = mixHex('#ffcf33', '#4ade80', e);
+  const manual = !!framer.manual;
+  octx.save();
+  octx.globalAlpha = b.a;
+  // soft dimming outside the box, inside the viewfinder only
+  const dim = 0.34 * (1 - e);
+  if (dim > 0.01) {
+    octx.beginPath(); octx.rect(F.x, F.y, F.w, F.h); roundRectPath(octx, x, y, w, h, 14);
+    octx.fillStyle = `rgba(0,0,0,${dim})`; octx.fill('evenodd');
+  }
+  // dark under-stroke keeps the line readable over bright skies and snow
+  octx.beginPath(); roundRectPath(octx, x, y, w, h, 14);
+  octx.lineWidth = 3.5; octx.strokeStyle = 'rgba(0,0,0,0.32)'; octx.stroke();
+  const pulse = framer.aligned ? 0.5 + 0.5 * Math.sin(((now - framer.alignedSince) / 1300) * Math.PI * 2) : 0;
+  octx.shadowColor = col; octx.shadowBlur = 12 + 10 * pulse * e + (manual ? 6 : 0);
+  octx.lineWidth = manual ? 2.2 : 1.6; octx.strokeStyle = col; octx.stroke();
+  // short corner ticks
+  octx.lineWidth = 3; octx.lineCap = 'round';
+  const c = Math.min(22, w / 4, h / 4), r = 14;
+  octx.beginPath();
+  for (const [px, py, sx, sy] of [[x, y, 1, 1], [x + w, y, -1, 1], [x, y + h, 1, -1], [x + w, y + h, -1, -1]]) {
+    octx.moveTo(px, py + sy * (r + c * 0.5)); octx.lineTo(px, py + sy * r); octx.arcTo(px, py, px + sx * r, py, r); octx.lineTo(px + sx * (r + c * 0.5), py);
+  }
+  octx.stroke();
+  // one soft ping the moment it lines up
+  const since = framer.alignedSince ? now - framer.alignedSince : 1e9;
+  if (since < 650) {
+    const k = since / 650;
+    octx.shadowBlur = 0; octx.globalAlpha = b.a * (1 - k) * 0.55; octx.lineWidth = 2;
+    octx.beginPath(); roundRectPath(octx, x - 10 * k, y - 10 * k, w + 20 * k, h + 20 * k, 14 + 6 * k); octx.stroke();
+  }
+  octx.restore();
+}
+
+// zebra mask (worker, low-res) → striped overlay at screen res
+function zebraFrom({ w, h, data }) {
+  const c = makeCanvas(w, h), g = c.getContext('2d'), img = g.createImageData(w, h);
+  for (let i = 0; i < data.length; i++) { img.data[i * 4 + 3] = data[i]; }
+  g.putImageData(img, 0, 0);
+  zebraCanvas = null;
+  return c;
+}
+let stripe = null;
+function drawZebras() {
+  if (!zebraCanvas) {
+    zebraCanvas = makeCanvas(F.w, F.h);
+    const g = zebraCanvas.getContext('2d');
+    g.imageSmoothingEnabled = true;
+    g.drawImage(zebraMask, 0, 0, F.w, F.h);
+    if (!stripe) {
+      const p = makeCanvas(12, 12), pg = p.getContext('2d');
+      pg.strokeStyle = 'rgba(255,255,255,0.85)'; pg.lineWidth = 3;
+      pg.beginPath(); pg.moveTo(-3, 15); pg.lineTo(15, -3); pg.moveTo(-3, 3); pg.lineTo(3, -3); pg.moveTo(9, 15); pg.lineTo(15, 9); pg.stroke();
+      stripe = g.createPattern(p, 'repeat');
+    }
+    g.globalCompositeOperation = 'source-in';
+    g.fillStyle = stripe; g.fillRect(0, 0, F.w, F.h);
+  }
+  octx.drawImage(zebraCanvas, F.x, F.y);
+}
+
+function drawHistogram(hist, clipHi) {
+  const c = $('#hist'), d = Math.min(devicePixelRatio || 1, 3), W = 120, H = 56;
+  if (c.width !== W * d) { c.width = W * d; c.height = H * d; }
+  const g = c.getContext('2d');
+  g.setTransform(d, 0, 0, d, 0, 0);
+  g.clearRect(0, 0, W, H);
+  let mx = 1;
+  for (let i = 0; i < 192; i++) mx = Math.max(mx, hist[i]);
+  g.globalCompositeOperation = 'lighter';
+  for (const [o, col] of [[0, 'rgba(255,80,80,0.7)'], [64, 'rgba(80,220,110,0.7)'], [128, 'rgba(90,140,255,0.75)']]) {
+    g.fillStyle = col; g.beginPath(); g.moveTo(0, H);
+    for (let i = 0; i < 64; i++) g.lineTo((i / 63) * W, H - Math.sqrt(hist[o + i] / mx) * (H - 4));
+    g.lineTo(W, H); g.fill();
+  }
+  g.globalCompositeOperation = 'source-over';
+  if (clipHi > 0.01) { g.fillStyle = '#ff4d4d'; g.fillRect(W - 6, 0, 6, H); }
+}
+
+function updateHint() {
+  const el = $('#hint');
+  let h = null;
+  if (S.mode === 'night') h = { key: 'night', text: 'Night · hold still when you shoot', icon: 'moon', muted: true };
+  else if (guideOn()) {
+    const st = visionStatus();
+    if (st === 'loading' || st === 'idle') h = { key: 'load', text: 'Loading smart framing…', muted: true };
+    else if (st === 'failed') h = { key: 'fail', text: 'Smart framing unavailable — grid still works', muted: true };
+    else h = framer.hint || (framer.target ? null : { key: 'none', text: S.mode === 'landscape' ? 'Looking for the horizon…' : 'Looking for a subject…', muted: true });
+  }
+  const key = h ? h.key + h.text : '';
+  if (key === hintKey) return;
+  hintKey = key;
+  el.hidden = !h;
+  if (!h) return;
+  el.className = 'pill' + (h.ok ? ' ok' : '') + (h.muted ? ' muted' : '');
+  el.innerHTML = (h.icon ? icon(h.icon) : '') + `<span>${h.text}</span>`;
+}
+
+let lastMatch = -1;
+function updatePoseMatch() {
+  const el = $('#pose-match');
+  if (!S.pose) { el.hidden = true; return; }
+  const t = POSES.find(p => p.id === S.pose);
+  const m = result?.pts ? poseMatch(t, result.pts) : null;
+  const v = m == null ? -1 : Math.round(m / 5) * 5;
+  if (v === lastMatch && !el.hidden) return;
+  lastMatch = v;
+  el.hidden = false;
+  el.textContent = m == null ? `Copy the “${t.name}” pose` : `${t.name} match ${v}%`;
+  const ok = m != null && m >= 85;
+  el.classList.toggle('ok', ok);
+  $('#pose-ghost').classList.toggle('match', ok);
+}
+
+// Auto-capture: green box held ~0.9 s while the phone is still → shoot, then cool down.
+let autoCooldown = 0;
+function autoCapture(now) {
+  const sh = $('#shutter');
+  const armed = S.autoCap && guideOn() && framer.aligned && framer.alignedSince && !counting && !bursting && !shooting && now > autoCooldown && now - lastMoveAt > 400;
+  const p = armed ? clamp((now - framer.alignedSince) / 900, 0, 1) : 0;
+  sh.style.setProperty('--p', p);
+  sh.classList.toggle('arming', p > 0);
+  if (p >= 1) { autoCooldown = now + 3000; framer.alignedSince = 0; shoot(); }
+}
+
+// ============================================================ capture
+const shutter = $('#shutter');
+let counting = null, held = false, saveQueue = Promise.resolve(), pending = 0, bursting = false, shooting = false;
+
+shutter.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  primeAudio();
+  held = true;
+  shutter.classList.add('press');
+  if (S.burst && !S.timer && !counting && S.mode !== 'night') runBurst();
+});
+const release = () => { held = false; shutter.classList.remove('press'); };
+shutter.addEventListener('pointerup', async () => {
+  const wasHeld = held;
+  release();
+  if (!wasHeld) return;
+  if (counting) { counting.cancel = true; toast('Timer cancelled', 1000); return; }
+  if (S.burst && !S.timer && S.mode !== 'night') return; // burst already running
+  if (S.timer && !(await countdown(S.timer))) return;
+  if (S.burst && S.mode !== 'night') runBurst(true); else shoot();
+});
+shutter.addEventListener('pointercancel', release);
+shutter.addEventListener('pointerleave', () => { if (!S.burst) release(); });
+
+async function countdown(sec) {
+  const el = $('#countdown');
+  counting = { cancel: false };
+  const me = counting;
+  shutter.classList.add('counting');
+  for (let i = sec; i > 0; i--) {
+    if (me.cancel) break;
+    el.hidden = false; el.textContent = i;
+    el.classList.remove('tick'); void el.offsetWidth; el.classList.add('tick');
+    await sleep(1000);
+  }
+  el.hidden = true;
+  shutter.classList.remove('counting');
+  counting = null;
+  return !me.cancel;
+}
+
+async function runBurst(afterTimer = false) {
+  if (bursting || !camRunning) return;
+  bursting = true;
+  const badge = $('#burst-count'), ids = [];
+  // Tap = 5 frames, hold = keep going (max 30). Rate is limited by JPEG encoding.
+  while (ids.length < 30 && (ids.length < 5 || (held && !afterTimer))) {
+    while (pending >= 2) await sleep(16);
+    const id = await captureOne({ burst: true });
+    if (!id) break;
+    ids.push(id);
+    badge.hidden = false; badge.textContent = ids.length;
+  }
+  await saveQueue;
+  await sleep(200);
+  badge.hidden = true;
+  bursting = false;
+  if (ids.length >= 3) (await lib()).bestShot(ids);
+}
+
+function feedback() {
+  const fl = $('#flash');
+  fl.classList.remove('go'); void fl.offsetWidth; fl.classList.add('go');
+  vf.classList.remove('squeeze'); void vf.offsetWidth; vf.classList.add('squeeze');
+  if (S.sound) shutterSound();
+}
+
+async function shoot() {
+  if (shooting) return;
+  shooting = true;
+  try { if (S.mode === 'night') await captureNightShot(); else await captureOne(); }
+  finally { shooting = false; }
+}
+
+// What to save: after a snap, the original is the wider view you framed and the
+// snap is stored as a (removable) crop — so the photo shows exactly the box, at
+// the stream's native resolution. Otherwise the live suggestion is kept, unapplied.
+function smartCapture() {
+  const rect = captureRect();
+  if (snapBase) {
+    const base = captureRect(snapBase);
+    let x = (rect.x - base.x) / base.w;
+    const y = (rect.y - base.y) / base.h, w = rect.w / base.w, h = rect.h / base.h;
+    if (cam.mirrored) x = 1 - x - w; // the grab is mirrored for selfies
+    const crop = { x: clamp(x, 0, 1 - w), y: clamp(y, 0, 1 - h), w: Math.min(1, w), h: Math.min(1, h) };
+    return { rect: base, smart: { crop, applied: true, from: 'snap', geoKey: '0|0', at: Date.now() } };
+  }
+  const t = framer.target, A = F.w / F.h;
+  if (guideOn() && t && !framer.aligned && t.w <= A * 1.001 && t.h <= 1.001) {
+    // keep the suggested frame's shape, nudged inside the picture
+    const w = t.w / A, h = t.h, inside = (Math.min(1, t.x / A + w) - Math.max(0, t.x / A)) * (Math.min(1, t.y + h) - Math.max(0, t.y)) / (w * h);
+    if (inside > 0.8) return { rect, smart: { crop: { x: clamp(t.x / A, 0, 1 - w), y: clamp(t.y, 0, 1 - h), w, h }, applied: false, from: 'live', geoKey: '0|0', at: Date.now() } };
+  }
+  return { rect, smart: null };
+}
+
+async function captureOne({ burst = false } = {}) {
+  if (!camRunning || !cam.ready) { toast('Camera isn’t ready'); return null; }
+  const { rect, smart } = smartCapture();
+  const canvas = cam.grab(rect);
+  feedback();
+  const { freshEdits } = await glMod();
+  const edits = freshEdits();
+  if (softEv) edits.exposure = Math.round(softEv * 50);
+  if (smart?.applied) edits.geo.crop = { ...smart.crop };
+  const rec = {
+    id: uid(), created: Date.now(), w: canvas.width, h: canvas.height, fav: false, albums: [], edits, smart,
+    meta: { zoom: +cam.zoom.toFixed(2), aspect: S.ratio, facing: cam.facing, lens: cam.lens, mode: S.mode, burst },
+  };
+  queueSave(rec, canvas, { portrait: S.mode === 'portrait' && !burst });
+  if (!burst) await sleep(60);
+  return rec.id;
+}
+
+async function captureNightShot() {
+  if (!camRunning || !cam.ready) { toast('Camera isn’t ready'); return; }
+  const ui = $('#night-ui'), bar = $('i', ui);
+  ui.hidden = false; bar.style.transform = 'scaleX(0)';
+  if (S.sound) shutterSound();
+  try {
+    const { captureNight } = await import('./night.js');
+    const { rect, smart } = smartCapture();
+    const canvas = await captureNight(cam, rect, { onProgress: p => (bar.style.transform = `scaleX(${p})`) });
+    feedback();
+    const { freshEdits } = await glMod();
+    const edits = freshEdits();
+    // stacked frames are cleaner, so lift the shadows and add gentle NR as editable defaults
+    Object.assign(edits, { exposure: Math.round(softEv * 50) + 20, shadows: 25, nr: 25 });
+    if (smart?.applied) edits.geo.crop = { ...smart.crop };
+    const rec = {
+      id: uid(), created: Date.now(), w: canvas.width, h: canvas.height, fav: false, albums: [], edits, smart,
+      meta: { zoom: +cam.zoom.toFixed(2), aspect: S.ratio, facing: cam.facing, lens: cam.lens, mode: 'night', night: true },
+    };
+    queueSave(rec, canvas);
+    toast('Night shot saved — 6 frames stacked', 1800);
+  } catch { toast('Night capture failed — try again'); }
+  finally { ui.hidden = true; }
+}
+
+function queueSave(rec, canvas, { portrait = false } = {}) {
+  pending++;
+  saveQueue = saveQueue.then(async () => {
+    try {
+      const original = await canvasToBlob(canvas, 'image/jpeg', 0.95);
+      const { makeDerived } = await renderMod();
+      const { preview, thumb } = await makeDerived(rec, canvas);
+      rec.thumb = await pack(thumb);
+      await addPhoto(rec, original, preview);
+      setThumb(thumb);
+      if (portrait) portraitJob(rec, canvas);
+      else freeCanvas(canvas);
+    } catch (e) {
+      toast(e?.name === 'QuotaExceededError' ? 'Storage full — delete or back up some photos' : 'Couldn’t save photo');
+      freeCanvas(canvas);
+    } finally { pending--; }
+  });
+}
+
+// Portrait mode: segment the person in the background and turn on blur (adjustable later).
+async function portraitJob(rec, canvas) {
+  try {
+    const r = await segmentPerson(canvas);
+    if (!r || r.coverage < 0.02) return;
+    const c = makeCanvas(r.w, r.h), g = c.getContext('2d'), img = g.createImageData(r.w, r.h);
+    for (let i = 0; i < r.data.length; i++) { const v = r.data[i]; img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = v; img.data[i * 4 + 3] = 255; }
+    g.putImageData(img, 0, 0);
+    await putMask(rec.id, await canvasToBlob(c, 'image/png'));
+    rec.edits.bokeh = 45;
+    const { makeDerived } = await renderMod();
+    const { preview, thumb } = await makeDerived(rec, canvas);
+    rec.thumb = await pack(thumb);
+    await savePhoto(rec, preview);
+    setThumb(thumb);
+  } catch { /* blur stays off; can be added in the editor */ }
+  finally { freeCanvas(canvas); }
+}
+
+let thumbUrl = null;
+function setThumb(blob) {
+  const t = $('#thumb');
+  if (thumbUrl) URL.revokeObjectURL(thumbUrl);
+  thumbUrl = blob ? URL.createObjectURL(blob) : null;
+  t.style.backgroundImage = thumbUrl ? `url(${thumbUrl})` : '';
+  t.classList.remove('pop'); void t.offsetWidth; t.classList.add('pop');
+}
+async function refreshThumb() {
+  try { const list = await listPhotos(); setThumb(list[0] ? unpack(list[0].thumb) : null); } catch { /* no db */ }
+}
+
+async function flipCamera() {
+  $('#flip').classList.toggle('spin');
+  framer.reset(); result = null;
+  softEv = hwEv = 0; S.ev = 0; save('ev'); $('#ev-badge').hidden = true;
+  cam.zoom = 1; S.zoom = 1; save('zoom'); snapBase = null;
+  await startCamera(cam.facing === 'user' ? 'environment' : 'user');
+}
+$('#flip').onclick = flipCamera;
+$('#thumb').onclick = async () => {
+  const list = await listPhotos();
+  const L = await lib();
+  if (!list.length) return L.openLibrary();
+  L.openViewerFor(list[0]);
+};
+
+// ============================================================ navigation
+function show(name) {
+  for (const s of $$('.screen')) s.classList.toggle('active', s.id === name || s.id === 'camera');
+  const leavingCamera = screen === 'camera' && name !== 'camera';
+  screen = name;
+  if (leavingCamera) stopCamera();
+  if (name === 'camera') { if (pendingReload) { location.reload(); return; } startCamera(); refreshThumb(); }
+}
+
+// ============================================================ settings sheet
+function openSettings() {
+  openSheet(async (s, close) => {
+    const row = (label, sub, key) => `<div class="row"><div>${label}<small>${sub}</small></div><button class="toggle ${S[key] ? 'on' : ''}" data-k="${key}" role="switch" aria-checked="${S[key]}" aria-label="${label}"></button></div>`;
+    s.innerHTML = `<h2>Settings</h2>
+      ${row('Level', 'Horizon line from the motion sensor', 'level')}
+      ${row('Histogram', 'RGB histogram; red edge = clipped highlights', 'hist')}
+      ${row('Zebras', 'Stripes over blown-out highlights', 'zebra')}
+      ${row('Shutter sound', 'Follows the silent switch', 'sound')}
+      <div class="row"><div>Offline<small data-off>Checking…</small></div></div>
+      <div class="row" data-inst hidden><div>Home Screen app<small>Install Lens so it opens full-screen and offline</small></div><button class="btn small" data-inst-btn>How</button></div>
+      <div class="row"><div>Storage<small data-st>Checking…</small></div></div>
+      <h2 style="margin-top:18px">What a web camera can’t do on iPhone</h2>
+      <ul>
+        <li>No RAW/ProRAW, Deep Fusion or Smart HDR — photos are frames from the live video stream, running at <b data-res>—</b>.</li>
+        <li>No manual ISO, shutter speed or focus distance. Exposure bias and WB lock are real only where Safari exposes them; otherwise exposure is saved as an editable edit.</li>
+        <li>Night mode stacks 6 video frames in software — less noise, but nowhere near Apple’s Night mode.</li>
+        <li>Portrait blur uses on-device person segmentation, not depth: hair edges can be soft, and it only works on people.</li>
+        <li>Lens switching: .5× uses the ultra-wide when Safari lists it; 2×/3× use hardware zoom where supported, otherwise a crop.</li>
+        <li>No volume-button shutter, Live Photos, or saving straight to Photos — use Share › Save Image.</li>
+      </ul>
+      <div class="btns"><button class="btn" data-close>Close</button></div>`;
+    $$('.toggle', s).forEach(t => (t.onclick = () => {
+      const k = t.dataset.k;
+      S[k] = !S[k]; save(k);
+      t.classList.toggle('on', S[k]); t.setAttribute('aria-checked', S[k]);
+      if (k === 'level') { if (S[k]) enableMotion(); else $('#level').hidden = true; }
+      if (k === 'hist') $('#hist').hidden = !S.hist;
+      if (k === 'zebra') zebraMask = null;
+      if ((k === 'hist' || k === 'zebra') && S[k]) initVision();
+    }));
+    $('[data-close]', s).onclick = () => close();
+    if (!(navigator.standalone === true || matchMedia('(display-mode: standalone)').matches)) {
+      $('[data-inst]', s).hidden = false;
+      $('[data-inst-btn]', s).onclick = () => import('./install.js').then(m => m.showInstall({ force: true }));
+    }
+    $('[data-res]', s).textContent = video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : 'n/a (camera off)';
+    $('[data-off]', s).textContent = offline.complete ? `Ready — works with no connection (${offline.version})` : 'Still downloading for offline use…';
+    const { storageLine } = await lib();
+    $('[data-st]', s).textContent = await storageLine();
+  });
+}
+
+// ============================================================ start
+syncChips();
+renderModes();
+renderZoomPills();
+renderPosePicker();
+$('#hist').hidden = !S.hist;
+$('#ev-range').value = S.ev;
+layout();
+refreshThumb();
+startCamera();
+requestAnimationFrame(tick);
+onVisionStatus(st => { if (st === 'failed') toast('Smart framing unavailable — grids and capture still work', 3000); });
+// Test hook, only with ?demo=… (the fake camera used for automated checks).
+if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get result() { return result; } };
+// Prefetch the heavier modules once the camera is up (instant later, cached for offline).
+setTimeout(() => { lib(); import('./editor.js'); renderMod(); }, 2500);

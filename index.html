@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Lens">
+<meta name="format-detection" content="telephone=no">
+<meta name="description" content="Lens — an offline camera with on-device smart framing and a pro film editor.">
+<title>Lens</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" href="favicon-32.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="apple-touch-startup-image" href="splash-1320x2868.png" media="(device-width: 440px) and (device-height: 956px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="splash-1260x2736.png" media="(device-width: 420px) and (device-height: 912px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="splash-1206x2622.png" media="(device-width: 402px) and (device-height: 874px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="splash-1290x2796.png" media="(device-width: 430px) and (device-height: 932px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="splash-1179x2556.png" media="(device-width: 393px) and (device-height: 852px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="splash-1284x2778.png" media="(device-width: 428px) and (device-height: 926px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="splash-1170x2532.png" media="(device-width: 390px) and (device-height: 844px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="splash-1080x2340.png" media="(device-width: 360px) and (device-height: 780px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="splash-1125x2436.png" media="(device-width: 375px) and (device-height: 812px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="splash-1242x2688.png" media="(device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="splash-828x1792.png" media="(device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="splash-750x1334.png" media="(device-width: 375px) and (device-height: 667px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)">
+<link rel="stylesheet" href="style.css">
+<link rel="modulepreload" href="util.js">
+<link rel="modulepreload" href="camera.js">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+
+<!-- ============ CAMERA ============ -->
+<section id="camera" class="screen active" aria-label="Camera">
+  <div id="stage">
+    <video id="video" playsinline muted autoplay disablepictureinpicture></video>
+    <div id="viewfinder">
+      <svg id="grid" preserveAspectRatio="none" viewBox="0 0 100 100" aria-hidden="true"></svg>
+      <div id="pose-ghost" aria-hidden="true"></div>
+      <div id="level" hidden><i class="ref l"></i><i class="bar"></i><i class="ref r"></i></div>
+      <div id="countdown" hidden></div>
+    </div>
+    <canvas id="overlay" aria-hidden="true"></canvas>
+    <canvas id="hist" aria-label="Histogram" hidden></canvas>
+    <div id="focus-ring" hidden><span class="sun"></span></div>
+    <div id="hint" class="pill" hidden></div>
+    <div id="offline-pill" class="pill small" hidden></div>
+    <div id="pose-match" class="pill small" hidden></div>
+    <button id="ev-badge" class="pill small" hidden aria-label="Reset exposure"></button>
+    <div id="zoom-pills" role="group" aria-label="Zoom"></div>
+    <div id="frame-tools">
+      <button id="snap-btn" class="round-btn hide" aria-label="Snap to frame"></button>
+      <button id="guide-btn" class="round-btn" aria-label="Hide framing guide"></button>
+    </div>
+    <div id="night-ui" hidden><b>Hold still…</b><span class="track"><i></i></span></div>
+    <div id="flash"></div>
+  </div>
+
+  <div id="pose-picker" class="tray" hidden></div>
+
+  <footer id="controls">
+    <div id="ev-row" hidden>
+      <span id="ev-note"></span>
+      <input id="ev-range" type="range" min="-2" max="2" step="0.1" value="0" aria-label="Exposure compensation">
+      <output id="ev-val">0.0</output>
+      <button id="wb-lock" class="opt" hidden aria-label="Lock white balance"></button>
+    </div>
+    <div id="chips" role="toolbar" aria-label="Camera options">
+      <button class="chip" id="c-ratio" aria-label="Aspect ratio">3:4</button>
+      <button class="chip" id="c-grid" aria-label="Grid"></button>
+      <button class="chip" id="c-timer" aria-label="Timer"></button>
+      <button class="chip" id="c-burst" aria-label="Burst mode"></button>
+      <button class="chip" id="c-auto" aria-label="Auto-capture"></button>
+      <button class="chip" id="c-ev" aria-label="Exposure"></button>
+      <button class="chip" id="c-pose" aria-label="Pose guides"></button>
+      <button class="chip" id="c-more" aria-label="More settings"></button>
+    </div>
+    <div id="modes" role="tablist" aria-label="Camera mode"></div>
+    <div id="shutter-row">
+      <button id="thumb" aria-label="Open library"></button>
+      <button id="shutter" aria-label="Take photo"><span></span><b id="burst-count" hidden></b></button>
+      <button id="flip" class="round" aria-label="Switch camera"></button>
+    </div>
+  </footer>
+
+  <div id="start" hidden>
+    <div class="logo"></div>
+    <h1>Lens</h1>
+    <p id="start-msg">Camera access is needed to take photos.</p>
+    <button id="start-btn" class="btn primary">Turn on camera</button>
+    <button id="start-lib" class="btn">Open library</button>
+  </div>
+</section>
+
+<!-- ============ LIBRARY ============ -->
+<section id="library" class="screen" aria-label="Library">
+  <header class="bar">
+    <button id="lib-back" class="icon" aria-label="Back to camera"></button>
+    <div class="bar-title"><b>Library</b><small id="lib-sub"></small></div>
+    <div class="grp"><button id="lib-select" class="txt">Select</button><button id="lib-menu" class="icon" aria-label="Library menu"></button></div>
+  </header>
+  <div id="lib-filters" class="opt-row filters"></div>
+  <div id="lib-grid"></div>
+  <div id="lib-empty" hidden><p>No photos yet.</p></div>
+  <footer id="lib-actions" class="actionbar" hidden>
+    <button id="lib-share" class="icon" aria-label="Export selected"></button>
+    <button id="lib-album" class="icon" aria-label="Add selected to album"></button>
+    <span id="lib-count">Tap photos</span>
+    <button id="lib-batch" class="icon" aria-label="Edit selected"></button>
+    <button id="lib-fav" class="icon" aria-label="Favorite selected"></button>
+    <button id="lib-del" class="icon danger" aria-label="Delete selected"></button>
+  </footer>
+  <button id="lib-add" class="fab" aria-label="Import from Photos"></button>
+  <input id="file-in" type="file" accept="image/*" multiple hidden>
+  <input id="backup-in" type="file" accept=".zip,application/zip" multiple hidden>
+</section>
+
+<!-- ============ VIEWER ============ -->
+<section id="viewer" class="screen" aria-label="Photo">
+  <header class="bar">
+    <button id="vw-back" class="icon" aria-label="All photos"></button>
+    <div id="vw-title"><b></b><small></small></div>
+    <button id="vw-camera" class="txt">Camera</button>
+  </header>
+  <div id="vw-suggest" class="banner" hidden>
+    <span id="vw-sg-text"></span>
+    <button id="vw-sg-preview" class="opt">Preview</button>
+    <button id="vw-sg-apply" class="opt on">Apply</button>
+    <button id="vw-sg-dismiss" class="icon" aria-label="Dismiss suggestion">&times;</button>
+  </div>
+  <div id="vw-smart" class="smart-chip" hidden><span id="vw-smart-txt"></span><button id="vw-smart-btn" class="opt"></button></div>
+  <div id="vw-stage"><img id="vw-img" alt=""></div>
+  <footer class="actionbar">
+    <button id="vw-share" class="icon" aria-label="Export"></button>
+    <button id="vw-fav" class="icon" aria-label="Favorite"></button>
+    <button id="vw-edit" class="txt pill-btn">Edit</button>
+    <button id="vw-album" class="icon" aria-label="Add to album"></button>
+    <button id="vw-suggest-btn" class="icon" aria-label="Find best frame"></button>
+    <button id="vw-del" class="icon danger" aria-label="Delete"></button>
+  </footer>
+</section>
+
+<!-- ============ EDITOR ============ -->
+<section id="editor" class="screen" aria-label="Editor">
+  <header class="bar">
+    <button id="ed-cancel" class="txt">Cancel</button>
+    <div class="grp">
+      <button id="ed-auto" class="icon" aria-label="Auto enhance"></button>
+      <button id="ed-undo" class="icon" aria-label="Undo"></button>
+      <button id="ed-redo" class="icon" aria-label="Redo"></button>
+      <button id="ed-history" class="icon" aria-label="Edit history"></button>
+      <button id="ed-more" class="icon" aria-label="Copy, paste and presets"></button>
+    </div>
+    <button id="ed-done" class="txt accent">Done</button>
+  </header>
+  <div id="ed-stage">
+    <canvas id="ed-canvas"></canvas>
+    <div id="ed-crop" hidden>
+      <div class="box">
+        <i class="g"></i>
+        <span data-h="nw"></span><span data-h="ne"></span><span data-h="sw"></span><span data-h="se"></span>
+        <span data-h="n"></span><span data-h="s"></span><span data-h="w"></span><span data-h="e"></span>
+      </div>
+    </div>
+    <svg id="ed-mask" hidden></svg>
+    <div id="ed-label" class="pill small" hidden>Original</div>
+  </div>
+  <div id="ed-panel">
+    <div id="ed-tool"></div>
+    <nav id="ed-tabs">
+      <div id="ed-tablist" role="tablist"></div>
+      <button id="ed-compare" aria-label="Hold to compare with original"></button>
+    </nav>
+  </div>
+</section>
+
+<!-- ============ SHEETS / TOASTS ============ -->
+<div id="scrim" hidden></div>
+<div id="sheet" class="sheet" hidden></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="rotate-note"><div class="logo"></div><p>Lens works in portrait.<br>Rotate your phone.</p></div>
+
+</body>
+</html>
