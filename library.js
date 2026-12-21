@@ -2,7 +2,7 @@
 // export options, backup/restore, crop suggestions and the burst best-shot picker.
 import { $, $$, clamp, icon, toast, hideToast, uid, esc, fmtDate, fmtBytes, decodeImage, makeCanvas, freeCanvas, openSheet, confirmSheet, askText, shareFiles, store } from './util.js';
 import { listPhotos, savePhoto, getOriginal, getPreview, deletePhotos, pack, unpack, kvGet, kvSet, addPhoto } from './db.js';
-import { makeDerived, exportFile, renderPhoto, EXPORT_SIZES, previewSide } from './render.js';
+import { makeDerived, exportFiles, renderPhoto, EXPORT_SIZES, previewSide } from './render.js';
 import { normalizeEdits, freshEdits, withShared, geoInfo, isNeutral } from './gl.js';
 import { PRESETS, loadCustomPresets, applyLook } from './presets.js';
 import { analyzeStill, scoreBurst } from './vision.js';
@@ -410,9 +410,15 @@ async function batchSheet(recs) {
 function exportSheet(recs) {
   if (!recs.length) return;
   const opts = { format: store.get('exFormat', 'jpeg'), size: store.get('exSize', 'full') };
+  if (opts.size === 'ig') opts.size = 'post';
+  if (!EXPORT_SIZES.some(x => x.id === opts.size)) opts.size = 'full';
+  // a photo edited for one Instagram size exports at that size by default
+  const sized = recs.length === 1 ? recs[0].edits?.size?.id : null;
+  if (sized && EXPORT_SIZES.some(x => x.id === sized)) opts.size = sized;
+  const slides = recs.find(r => r.edits?.size?.id === 'carousel')?.edits.size.n;
   openSheet((s, close) => {
     s.innerHTML = `<h2>Export ${recs.length > 1 ? recs.length + ' photos' : 'photo'}</h2>
-      <p>Edits and borders are applied. Choose “Save Image” for Photos, or Instagram in the share sheet.</p>
+      <p>Edits, frames, stickers and text are applied. Choose “Save Image” for Photos, or Instagram in the share sheet.${slides ? ` Carousel: you’ll get ${slides} slides to post together, in order.` : ''} Instagram sizes are exact (1080 px wide) so Instagram doesn’t resize them.</p>
       <div class="opt-row wrap" data-f></div><div class="opt-row wrap" data-s></div>
       <div class="btns"><button class="btn primary" data-go>Export</button><button class="btn" data-x>Cancel</button></div>`;
     const group = (sel, items, key) => {
@@ -432,7 +438,7 @@ function exportSheet(recs) {
         let n = 0;
         for (const r of recs) {
           toast(recs.length > 1 ? `Rendering ${++n} of ${recs.length}…` : 'Rendering…', 60000);
-          files.push(await exportFile(r, opts));
+          files.push(...(await exportFiles(r, opts)));
           // Settings › "Save original + edited": the untouched original goes along too
           if (withOriginal) {
             const o = await getOriginal(r.id);

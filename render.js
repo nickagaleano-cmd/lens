@@ -1,7 +1,7 @@
 // Rendering a stored photo (original + edit settings) to pixels: previews,
 // thumbnails and full-resolution exports all come through here.
 import { withShared, outputSize, normalizeEdits, isNeutral } from './gl.js';
-import { compose } from './borders.js';
+import { composeAll, sizeDims, sizeById, splitSlides, photoRect, remapLayers } from './creative.js';
 import { decodeImage, dimsOf, makeCanvas, freeCanvas, canvasToBlob, MAX_PIXELS, stamp } from './util.js';
 import { getOriginal, getMask } from './db.js';
 
@@ -18,11 +18,19 @@ async function retrying(fn) {
 }
 
 // source: optional decoded original. maxSide caps the edited image (pre-border).
-export async function renderPhoto(rec, { maxSide = Infinity, source = null, border = true, edits = null, cap = MAX_PIXELS } = {}) {
-  const e = normalizeEdits(edits || rec.edits);
+// border: false skips frames, effects, sizes and layers. out: forced [W, H] (Instagram sizes).
+// retarget: an Instagram size id to lay the photo out for (stickers stay on the same spot).
+export async function renderPhoto(rec, { maxSide = Infinity, source = null, border = true, edits = null, cap = MAX_PIXELS, out = null, retarget = null } = {}) {
+  let e = normalizeEdits(edits || rec.edits);
   const img = source || (await decodeImage(await getOriginal(rec.id)));
   let [W, H] = dimsOf(img);
   const dims = outputSize(e.geo, W, H);
+  if (retarget && e.size.id !== retarget) {
+    const a = photoRect(e, dims[0], dims[1]);
+    // an unsized photo keeps everything (Fit); a sized one keeps its Fill/Fit choice
+    e.size = { ...e.size, id: retarget, px: 0.5, py: 0.5, fit: e.size.id === 'orig' ? 'fit' : e.size.fit };
+    remapLayers(e.layers, a, photoRect(e, dims[0], dims[1]));
+  }
   let [ow, oh] = dims;
   const s = Math.min(1, maxSide / Math.max(ow, oh), Math.sqrt(cap / (ow * oh)));
   ow = Math.max(1, Math.round(ow * s)); oh = Math.max(1, Math.round(oh * s));
@@ -56,7 +64,7 @@ export async function renderPhoto(rec, { maxSide = Infinity, source = null, bord
     return c;
   });
   if (src !== img) freeCanvas(src);
-  return border ? compose(flat, e, rec, dims) : flat;
+  return border ? composeAll(flat, e, rec, dims, { out, seed: seedFor(rec.id) }) : flat;
 }
 
 export async function loadMask(id) {
@@ -89,48 +97,40 @@ export function makeDerived(rec, source) {
 export const EXPORT_SIZES = [
   { id: 'full', name: 'Full size' },
   { id: '2048', name: 'Large · 2048' },
-  { id: 'ig', name: 'Instagram feed · 1080' },
-  { id: 'story', name: 'Story · 1080×1920' },
+  { id: 'post', name: 'Post 4:5 · 1080×1350' },
+  { id: 'square', name: 'Square · 1080×1080' },
+  { id: 'story', name: 'Story / Reel · 1080×1920' },
+  { id: 'land', name: 'Landscape · 1080×566' },
 ];
+const IG = ['post', 'square', 'story', 'land'];
 
-// format: 'jpeg' | 'png'; size: one of EXPORT_SIZES ids.
-export async function exportFile(rec, { format = 'jpeg', size = 'full' } = {}) {
-  const maxSide = size === '2048' ? 2048 : size === 'full' ? Infinity : 2400;
-  const png = format === 'png';
-  const tag = size === 'full' ? '' : `_${size}`, name = `Lens_${stamp(rec.created)}${tag}.${png ? 'png' : 'jpg'}`;
+// format: 'jpeg' | 'png'; size: one of EXPORT_SIZES ids. Returns one file, or
+// one per slide for a carousel. Instagram sizes are exact pixels, sRGB, JPEG 92.
+export async function exportFiles(rec, { format = 'jpeg', size = 'full' } = {}) {
+  if (size === 'ig') size = 'post';
+  const e = normalizeEdits(rec.edits), png = format === 'png', type = png ? 'image/png' : 'image/jpeg';
+  const ext = png ? 'png' : 'jpg', base = `Lens_${stamp(rec.created)}`;
+  const q = IG.includes(size) || e.size.id === 'carousel' ? 0.92 : 0.95;
   // No edits, full size, same format: the original file itself — pixel-identical, never re-encoded.
   if (size === 'full' && isNeutral(rec.edits)) {
     const orig = await getOriginal(rec.id);
-    if (orig?.type === (png ? 'image/png' : 'image/jpeg')) return new File([orig], name, { type: orig.type, lastModified: rec.created });
+    if (orig?.type === type) return [new File([orig], `${base}.${ext}`, { type: orig.type, lastModified: rec.created })];
   }
-  const blob = await retrying(async cap => {
-    let canvas = await renderPhoto(rec, { maxSide, cap });
-    if (size === 'ig' || size === 'story') {
-      const light = ['white', 'polaroid', 'specs'].includes(rec.edits?.border);
-      const out = size === 'ig' ? fitFeed(canvas, light) : fitStory(canvas);
-      freeCanvas(canvas); canvas = out;
-    }
-    try { return await canvasToBlob(canvas, png ? 'image/png' : 'image/jpeg', 0.95); }
-    finally { freeCanvas(canvas); }
+  const blobs = await retrying(async cap => {
+    const maxSide = size === '2048' ? 2048 : size === 'full' ? Infinity : 2400;
+    let canvases;
+    if (e.size.id === 'carousel') {
+      const out = size === 'full' ? null : sizeDims(e.size);
+      const c = await renderPhoto(rec, { maxSide: size === 'full' ? Infinity : 1080 * e.size.n * 1.25, cap, out });
+      canvases = splitSlides(c, e.size.n); freeCanvas(c);
+    } else if (IG.includes(size)) {
+      const t = sizeById(size), out = [t.w, t.h];
+      canvases = [await renderPhoto(rec, { maxSide, cap, out, retarget: size })];
+    } else canvases = [await renderPhoto(rec, { maxSide, cap })];
+    try { return await Promise.all(canvases.map(c => canvasToBlob(c, type, q))); }
+    finally { canvases.forEach(freeCanvas); }
   });
-  return new File([blob], name, { type: blob.type, lastModified: rec.created });
+  const tag = size === 'full' ? '' : `_${size}`;
+  return blobs.map((b, i) => new File([b], blobs.length > 1 ? `${base}_slide${i + 1}of${blobs.length}.${ext}` : `${base}${tag}.${ext}`, { type: b.type, lastModified: rec.created }));
 }
-
-// Instagram feed: 1080 wide, aspect kept within 4:5 … 1.91:1 (padded if outside).
-function fitFeed(src, light) {
-  const r = Math.min(1.91, Math.max(0.8, src.width / src.height));
-  const W = 1080, H = Math.round(W / r), c = makeCanvas(W, H), g = c.getContext('2d');
-  g.fillStyle = light ? '#fbfbf8' : '#000'; g.fillRect(0, 0, W, H);
-  const s = Math.min(W / src.width, H / src.height);
-  g.imageSmoothingQuality = 'high';
-  g.drawImage(src, (W - src.width * s) / 2, (H - src.height * s) / 2, src.width * s, src.height * s);
-  return c;
-}
-function fitStory(src) {
-  const W = 1080, H = 1920, c = makeCanvas(W, H), g = c.getContext('2d');
-  g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
-  const s = Math.min((W * 0.92) / src.width, (H * 0.8) / src.height);
-  g.imageSmoothingQuality = 'high';
-  g.drawImage(src, (W - src.width * s) / 2, (H - src.height * s) / 2, src.width * s, src.height * s);
-  return c;
-}
+export const exportFile = async (rec, opts) => (await exportFiles(rec, opts))[0];

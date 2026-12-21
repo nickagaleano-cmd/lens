@@ -116,3 +116,10 @@ export async function segmentPerson(src) {
   const bmp = await toBitmap(src, 512);
   return call('segment', { bmp }, [bmp]);
 }
+
+// Sticker cut-out: the object under (x, y) — 0–1 of the image — via the
+// on-device interactive segmenter. Doesn't need the camera models.
+export async function cutoutAt(src, x, y, long = 1024) {
+  const bmp = await toBitmap(src, long);
+  return call('cutout', { bmp, x, y }, [bmp], 90000);
+}

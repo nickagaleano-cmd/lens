@@ -46,21 +46,11 @@ export const SECTION_KEYS = {
   grade: ['split'],
   masks: ['masks'],
   detail: ['texture', 'clarity', 'dehaze', 'sharpness', 'nr'],
-  effects: ['vignette', 'grain', 'fade'],
+  effects: ['vignette', 'grain', 'fade', 'fx', 'bokeh'],
   portrait: ['bokeh', 'bgExp'],
-  border: ['border'],
 };
 export const PORTRAIT = [['bokeh', 'Background blur', 0, 100], ['bgExp', 'Background light', -100, 100]];
 export const ADJUST = [...LIGHT, ...COLOR, ...DETAIL, ...EFFECTS];
-
-export const BORDERS = [
-  { id: 'none', name: 'None' },
-  { id: 'white', name: 'White' },
-  { id: 'black', name: 'Black' },
-  { id: 'polaroid', name: 'Instant' },
-  { id: 'film', name: 'Film strip' },
-  { id: 'specs', name: 'Specs' },
-];
 
 // ---- custom presets (stored in IndexedDB, included in backups) ----
 export async function loadCustomPresets() { return kvGet('presets', []); }

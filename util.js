@@ -368,6 +368,14 @@ const P = {
   unsnap: '<rect x="3.5" y="3.5" width="17" height="17" rx="2.5"/><path d="M9 9L6 6m0 3V6h3M15 9l3-3m0 3V6h-3M9 15l-3 3m0-3v3h3M15 15l3 3m0-3v3h-3"/>',
   hand: '<path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12M11 11.5V4a1.5 1.5 0 0 1 3 0v7.5M14 11.5V5.5a1.5 1.5 0 0 1 3 0V14a6 6 0 0 1-6 6h-.5a6 6 0 0 1-4.9-2.6L3.8 14.2a1.5 1.5 0 0 1 2.4-1.8L8 14.5"/>',
   cropSmart: '<path d="M6 2.5V16a2 2 0 0 0 2 2h13.5M2.5 6H16a2 2 0 0 1 2 2v13.5"/><path d="M11 8.2l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/>',
+  sliders: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/>',
+  filters: '<circle cx="9" cy="10" r="5"/><circle cx="15" cy="10" r="5"/><circle cx="12" cy="15" r="5"/>',
+  frameIc: '<rect x="3.5" y="3.5" width="17" height="17" rx="1.5"/><rect x="7.5" y="7.5" width="9" height="7" rx=".5"/>',
+  sticker: '<path d="M20 12.5V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h6.5z"/><path d="M20 12.5L12.5 20v-5.5a2 2 0 0 1 2-2z"/><path d="M8.5 13.5q2 2 4 0"/><path d="M9 9h.01M14 9h.01"/>',
+  textT: '<path d="M5 6V4.5h14V6M12 4.5V19.5M9 19.5h6"/>',
+  sparkle: '<path d="M10 3.5l1.6 4.4 4.4 1.6-4.4 1.6L10 15.5l-1.6-4.4L4 9.5l4.4-1.6z"/><path d="M17.5 14l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/>',
+  aspect: '<rect x="6.5" y="3" width="11" height="18" rx="2"/><path d="M3 8.5v7M21 8.5v7"/>',
+  eyedrop: '<path d="M14.5 5.5l4 4M16.5 3.5a2.1 2.1 0 0 1 3 3l-2 2-3-3z"/><path d="M14.5 7.5L6 16v2.5h2.5L17 10"/>',
   cropOff: '<path d="M6 2.5V16a2 2 0 0 0 2 2h13.5M2.5 6H16a2 2 0 0 1 2 2v13.5"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/>',
 };
 export const icon = (name, cls = 'i') => `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${P[name] || ''}</svg>`;

@@ -2,9 +2,10 @@
 // (mipmapped), the preview is rendered at screen resolution, and the stored
 // result is only the settings object — re-editable forever.
 import { $, $$, clamp, icon, toast, uid, makeCanvas, freeCanvas, confirmSheet, askText, openSheet, canvasToBlob, onTaps, esc, dimsOf } from './util.js';
-import { Renderer, withShared, outputSize, geoInfo, geoAffine, normalizeEdits, LOOK_KEYS, HSL_COLORS, MASK_ADJ, DEFAULT_EDITS } from './gl.js';
-import { compose } from './borders.js';
-import { PRESETS, LIGHT, COLOR, SPLIT, GRADE_WHEELS, DETAIL, EFFECTS, SECTION_KEYS, PORTRAIT, BORDERS, loadCustomPresets, saveCustomPreset, deleteCustomPreset, applyLook, presetName } from './presets.js';
+import { Renderer, withShared, outputSize, geoInfo, geoAffine, normalizeEdits, isNeutral, LOOK_KEYS, HSL_COLORS, MASK_ADJ, DEFAULT_EDITS } from './gl.js';
+import { applyFx, composeBase, isCreativeNeutral, preloadLayers } from './creative.js';
+import { creativeMethods, hideSnack } from './creative-ui.js';
+import { PRESETS, LIGHT, COLOR, SPLIT, GRADE_WHEELS, DETAIL, SECTION_KEYS, PORTRAIT, loadCustomPresets, saveCustomPreset, deleteCustomPreset, applyLook, presetName } from './presets.js';
 import { analyzeStill, segmentPerson } from './vision.js';
 import { seedFor, loadMask, makeDerived } from './render.js';
 import { CurveEditor } from './curves.js';
@@ -20,8 +21,11 @@ const FULL = Object.freeze({ x: 0, y: 0, w: 1, h: 1 });
 const NO_GPU = { W: 1, H: 1, maxTex: 4096, canvas: makeCanvas(1, 1), gl: { isContextLost: () => false }, setImage() {}, setSeg() {}, async setLut() {}, releaseImage() {}, render() { return this.canvas; } };
 const meanRGB = d => { let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2]; return Math.round(s / (d.length * 0.75)); };
 const RATIOS = [['free', 'Free', null], ['orig', 'Original', 'orig'], ['1:1', '1:1', 1], ['4:5', '4:5', 4 / 5], ['3:4', '3:4', 3 / 4], ['9:16', '9:16', 9 / 16], ['16:9', '16:9', 16 / 9]];
-const TABS = [['presets', 'Filters'], ['light', 'Light'], ['color', 'Color'], ['grade', 'Grading'], ['masks', 'Masks'], ['detail', 'Detail'], ['effects', 'Effects'], ['portrait', 'Portrait'], ['crop', 'Crop'], ['border', 'Border']];
-const SECTION_NAME = Object.fromEntries(TABS);
+// Bottom tabs (one-thumb), and the tools inside Adjust.
+const TABS = [['adjust', 'Adjust', 'sliders'], ['presets', 'Filters', 'filters'], ['frames', 'Frames', 'frameIc'], ['stickers', 'Stickers', 'sticker'], ['text', 'Text', 'textT'], ['effects', 'Effects', 'sparkle'], ['size', 'Size', 'aspect']];
+const ADJ = [['light', 'Light'], ['color', 'Color'], ['grade', 'Grading'], ['masks', 'Masks'], ['detail', 'Detail'], ['portrait', 'Portrait'], ['crop', 'Crop']];
+const SECTION_NAME = Object.fromEntries([...TABS, ...ADJ].map(([id, n]) => [id, n]));
+const topOf = t => (ADJ.some(a => a[0] === t) ? 'adjust' : t);
 const ADJ_LABEL = { exposure: 'Exposure', contrast: 'Contrast', saturation: 'Saturation', warmth: 'Warmth', clarity: 'Clarity', tint: 'Tint', highlights: 'Highlights', shadows: 'Shadows' };
 const getP = (o, k) => k.split('.').reduce((a, p) => a?.[p], o);
 const setP = (o, k, v) => { const ps = k.split('.'), last = ps.pop(); ps.reduce((a, p) => a[p], o)[last] = v; };
@@ -41,9 +45,9 @@ export class Editor {
     this.sel = {};
     this.sub = { light: 'adjust', color: 'adjust' };
     this.maskIdx = -1;
-    $('#ed-tablist').replaceChildren(...TABS.map(([id, name]) => {
+    $('#ed-tablist').replaceChildren(...TABS.map(([id, name, ic]) => {
       const b = document.createElement('button');
-      b.dataset.tab = id; b.textContent = name; b.setAttribute('role', 'tab');
+      b.dataset.tab = id; b.innerHTML = `${icon(ic)}<span>${name}</span>`; b.setAttribute('role', 'tab');
       b.onclick = () => this.setTab(id);
       return b;
     }));
@@ -58,6 +62,7 @@ export class Editor {
     this.overlay = new MaskOverlay(this);
     this._bindCompare();
     this._bindCrop();
+    this._initCreative();
     addEventListener('resize', () => this.root.classList.contains('active') && this.draw());
   }
 
@@ -75,14 +80,17 @@ export class Editor {
     this.small = makeCanvas(W0 * s, H0 * s);
     this.small.getContext('2d', { willReadFrequently: true }).drawImage(original, 0, 0, this.small.width, this.small.height);
     this.lumHist = lumaHistogram(this.small);
-    this.seg = null; this.segState = 'none';
+    this.seg = null; this.segState = 'none'; this.segP = null;
     this.seg = await loadMask(rec.id);
     if (this.seg) this.segState = 'ready';
     this.gpuTries = 0;
     await this._gpu();
     this.custom = await loadCustomPresets().catch(() => []);
     this.ratio = 'free'; this.maskIdx = this.e.masks.length ? 0 : -1;
-    this.thumbs = new Map();
+    this.thumbs = new Map(); this.frameThumbs = null;
+    this.selId = null; this.stkSeg = 'stickers'; this.pickFn = null; this.adjSub = 'light';
+    // fonts and stickers used by this photo, so the first preview is complete
+    await Promise.race([preloadLayers(this.e, 1080).catch(() => {}), new Promise(r => setTimeout(r, 1500))]);
     this.setTab('presets');
     this._syncHistoryButtons();
     this._makePresetThumbs();
@@ -94,6 +102,9 @@ export class Editor {
     this.thumbs = new Map();
     this.src?.close?.(); this.src = null;
     this.renderer?.releaseImage(); this.overlay.hide();
+    for (const c of this.frameThumbs?.values() || []) freeCanvas(c);
+    this.frameThumbs = null; this.selId = null; this.drawMode = false; this.pickFn = null;
+    hideSnack();
   }
 
   // ---------- GPU preview, with recovery ----------
@@ -201,6 +212,7 @@ export class Editor {
   async _restore() {
     this.e = JSON.parse(this.hist[this.hi].s);
     this.maskIdx = Math.min(this.maskIdx, this.e.masks.length - 1);
+    if (!this._sel()) this.selId = null;
     await this.renderer.setLut(this.e.preset).catch(() => {});
     this._syncHistoryButtons();
     this.setTab(this.tab);
@@ -208,6 +220,7 @@ export class Editor {
   _syncHistoryButtons() {
     $('#ed-undo').disabled = this.hi === 0;
     $('#ed-redo').disabled = this.hi >= this.hist.length - 1;
+    $('#ed-revert').hidden = isNeutral(this.e);
   }
   get changed() { return JSON.stringify(this.e) !== JSON.stringify(normalizeEdits(this.rec.edits)) || JSON.stringify(this.smartOut()) !== JSON.stringify(this.rec.smart || null); }
   // Smart-crop record to save: "applied" means the current crop *is* the smart frame.
@@ -255,7 +268,7 @@ export class Editor {
       item('history', 'Snapshots…', () => this.snapshotsPanel());
       item('plus', 'Save as a copy', () => this.saveCopy());
       item('undo', 'Reset all edits (keep crop)', () => { const geo = this.e.geo; this.e = normalizeEdits({ geo }); this.commit('Reset all'); this.setTab(this.tab); });
-      item('close', 'Revert to original', () => this.revertToOriginal());
+      item('close', 'Revert to original (removes everything)', () => this.revertAll());
     });
   }
 
@@ -290,7 +303,14 @@ export class Editor {
     const ow = Math.max(1, Math.round(iw * fit)), oh = Math.max(1, Math.round(ih * fit));
     const showMask = tab === 'masks' && this.showMask ? this.maskIdx : -1;
     let out = this.mode2d ? this._draw2d(e, ow, oh, crop) : this.renderer.render(e, ow, oh, { neutral: this.comparing, crop, seed: seedFor(this.rec.id), showMask });
-    if (!cropMode && tab !== 'masks' && e.border !== 'none') out = compose(out, e, this.rec, outputSize(e.geo, this.fullW, this.fullH));
+    // effects → frame → Instagram size (stickers and text are on the layer canvas above)
+    if (!cropMode && tab !== 'masks' && !this.comparing && !isCreativeNeutral({ ...e, layers: [] })) {
+      const seed = seedFor(this.rec.id), fxc = applyFx(out, e.fx, seed);
+      const base = composeBase(fxc, e, this.rec, outputSize(e.geo, this.fullW, this.fullH), { seed });
+      if (fxc !== out && fxc !== base) freeCanvas(fxc);
+      if (base !== out && out !== this.renderer.canvas) freeCanvas(out);
+      out = base;
+    }
     if (this.canvas.width !== out.width || this.canvas.height !== out.height) { this.canvas.width = out.width; this.canvas.height = out.height; }
     const k = Math.min(availW / out.width, availH / out.height);
     this.canvas.style.width = `${out.width * k}px`;
@@ -305,23 +325,47 @@ export class Editor {
     if (out !== this.renderer.canvas) freeCanvas(out);
     if (cropMode) this._placeCrop();
     if (tab === 'masks') this.overlay.place(); else this.overlay.hide();
+    this._placeLayers();
   }
 
   // ---------- tabs ----------
-  setTab(tab) {
+  setTab(tab, { redraw = true } = {}) {
+    if (tab === 'adjust') tab = this.adjSub || 'light';
+    if (ADJ.some(a => a[0] === tab)) this.adjSub = tab;
+    if (tab !== this.tab) this.pickFn = null;
     this.tab = tab;
-    $$('#ed-tabs [data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
-    $('#ed-tabs [data-tab].on')?.scrollIntoView({ inline: 'center', block: 'nearest' });
+    const top = topOf(tab);
+    $$('#ed-tabs [data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === top));
     this.cropEl.hidden = tab !== 'crop';
+    // a selected sticker/text only stays selected on its own tab
+    const sel = this._sel();
+    if (sel && !((tab === 'text' && sel.type === 'text') || (tab === 'stickers' && sel.type !== 'text'))) this.selId = null;
+    this.drawMode = tab === 'stickers' && this.stkSeg === 'draw';
+    const keep = this.tool.scrollTop;
     this.tool.replaceChildren();
     this.tool.className = 'tool-' + tab;
+    if (top === 'adjust') this._adjustBar(tab);
     if (SECTION_KEYS[tab]) this._sectionBar(tab);
-    ({ presets: () => this._presetsUI(),
+    ({ presets: () => this._presetsUI(), frames: () => this._framesUI(), stickers: () => this._stickersUI(), text: () => this._textUI(), size: () => this._sizeUI(),
       light: () => (this.sub.light === 'curves' ? this._curvesUI() : this._sliders('light', LIGHT)),
       color: () => (this.sub.color === 'hsl' ? this._hslUI() : this._sliders('color', COLOR)),
-      grade: () => this._gradeUI(), detail: () => this._sliders('detail', DETAIL), effects: () => this._sliders('effects', EFFECTS), masks: () => this._masksUI(),
-      portrait: () => this._portraitUI(), crop: () => this._cropUI(), border: () => this._borderUI() })[tab]();
-    this.draw();
+      grade: () => this._gradeUI(), detail: () => this._sliders('detail', DETAIL), effects: () => this._fxUI(), masks: () => this._masksUI(),
+      portrait: () => this._portraitUI(), crop: () => this._cropUI() })[tab]();
+    if (!redraw) this.tool.scrollTop = keep;
+    if (redraw) this.draw(); else this._placeLayers();
+  }
+  // Light · Color · Grading · Masks · Detail · Portrait · Crop, inside Adjust.
+  _adjustBar(tab) {
+    const row = document.createElement('div');
+    row.className = 'seg-row chips adjust-bar';
+    for (const [id, name] of ADJ) {
+      const b = document.createElement('button');
+      b.className = 'seg' + (id === tab ? ' on' : ''); b.textContent = name;
+      b.onclick = () => this.setTab(id);
+      row.append(b);
+    }
+    this.tool.append(row);
+    requestAnimationFrame(() => row.querySelector('.on')?.scrollIntoView({ inline: 'center', block: 'nearest' }));
   }
 
   // Top row of a section: sub-tool switch (Light › Curves, Color › HSL) and "Reset <section>".
@@ -351,16 +395,6 @@ export class Editor {
     this.commit(`Reset ${SECTION_NAME[tab].toLowerCase()}`);
     this.setTab(tab);
   }
-  async revertToOriginal() {
-    this.e = normalizeEdits(null);
-    this.smart = this.smart ? { ...this.smart, applied: false } : null;
-    this.maskIdx = -1;
-    await this.renderer.setLut(null).catch(() => {});
-    this.commit('Revert to original');
-    this.setTab(this.tab === 'crop' ? 'presets' : this.tab);
-    toast('Back to the original — undo brings your edits back');
-  }
-
   // Named versions of this photo's edit, saved on the photo itself.
   snapshotsPanel() {
     openSheet((s, close) => {
@@ -654,24 +688,31 @@ export class Editor {
   }
 
   // ---------- portrait ----------
+  // Person mask for background blur (Portrait tab, Effects › Blur background).
+  _ensureSeg() {
+    if (this.segState !== 'none') return this.segP || Promise.resolve(this.segState);
+    this.segState = 'busy';
+    return (this.segP = (async () => {
+      try {
+        const r = await segmentPerson(this.src);
+        if (!r || r.coverage < 0.01) this.segState = 'empty';
+        else {
+          const c = maskCanvas(r);
+          this.seg = c; this.renderer.setSeg(c); this.segState = 'ready';
+          putMask(this.rec.id, await canvasToBlob(c, 'image/png')).catch(() => {});
+        }
+      } catch { this.segState = 'failed'; }
+      if (this.tab === 'portrait' || this.tab === 'effects') this.setTab(this.tab);
+      return this.segState;
+    })());
+  }
   async _portraitUI() {
     const note = document.createElement('p');
     note.className = 'tool-note';
     this.tool.append(note);
     if (this.segState === 'none') {
-      this.segState = 'busy';
       note.textContent = 'Finding the person… (on-device)';
-      try {
-        const r = await segmentPerson(this.src);
-        if (!r || r.coverage < 0.01) { this.segState = 'empty'; }
-        else {
-          const c = maskCanvas(r);
-          this.seg = c; this.renderer.setSeg(c); this.segState = 'ready';
-          putMask(this.rec.id, await canvasToBlob(c, 'image/png')).catch(() => {});
-          if (!this.e.bokeh) { this.e.bokeh = 45; this.commit('Portrait blur 45'); }
-        }
-      } catch { this.segState = 'failed'; }
-      if (this.tab === 'portrait') this.setTab('portrait');
+      if ((await this._ensureSeg()) === 'ready' && !this.e.bokeh) { this.e.bokeh = 45; this.commit('Portrait blur 45'); this.setTab('portrait'); }
       return;
     }
     if (this.segState === 'busy') { note.textContent = 'Finding the person…'; return; }
@@ -681,22 +722,6 @@ export class Editor {
     }
     note.textContent = 'Blur and light the background behind the person. Adjustable any time.';
     this._sliders('portrait', PORTRAIT);
-  }
-
-  _borderUI() {
-    const row = document.createElement('div');
-    row.className = 'opt-row';
-    for (const b of BORDERS) {
-      const btn = document.createElement('button');
-      btn.className = 'opt' + (this.e.border === b.id ? ' on' : '');
-      btn.textContent = b.name;
-      btn.onclick = () => { this.e.border = b.id; this.commit(`Border ${b.name}`); this.setTab('border'); };
-      row.append(btn);
-    }
-    const note = document.createElement('p');
-    note.className = 'tool-note';
-    note.textContent = this.e.border === 'specs' ? 'Prints date, zoom, lens and your settings under the photo.' : 'Borders are part of the exported photo.';
-    this.tool.append(row, note);
   }
 
   // ---------- auto enhance ----------
@@ -1022,3 +1047,5 @@ function maskCanvas({ w, h, data }) {
   g.putImageData(img, 0, 0);
   return c;
 }
+
+Object.assign(Editor.prototype, creativeMethods);

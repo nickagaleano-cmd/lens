@@ -175,8 +175,10 @@
         <span data-h="n"></span><span data-h="s"></span><span data-h="w"></span><span data-h="e"></span>
       </div>
     </div>
+    <canvas id="ed-layers" aria-label="Stickers and text — drag to move, pinch to resize, twist to rotate" hidden></canvas>
     <svg id="ed-mask" hidden></svg>
     <div id="ed-label" class="pill small" hidden>Original</div>
+    <button id="ed-revert" hidden></button>
   </div>
   <div id="ed-panel">
     <div id="ed-tool"></div>
@@ -191,6 +193,7 @@
 <div id="scrim" hidden></div>
 <div id="sheet" class="sheet" hidden></div>
 <div id="toast" role="status" aria-live="polite"></div>
+<div id="snack" role="status" aria-live="polite"></div>
 <div id="busy" aria-hidden="true"><i></i></div>
 <button id="update-banner" hidden>Update available — tap to refresh</button>
 <div id="fly" aria-hidden="true"></div>

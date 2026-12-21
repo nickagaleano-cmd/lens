@@ -1,7 +1,7 @@
 // Vision worker: all MediaPipe inference + image statistics run here so the
 // camera preview on the main thread never stalls. Module worker; MediaPipe
 // loads its module-flavoured wasm loader via import().
-import { FilesetResolver, PoseLandmarker, ObjectDetector, FaceDetector, FaceLandmarker, ImageSegmenter } from './vision_bundle.mjs';
+import { FilesetResolver, PoseLandmarker, ObjectDetector, FaceDetector, FaceLandmarker, ImageSegmenter, InteractiveSegmenterLegacy } from './vision_bundle.mjs';
 import { MODE, pickSubject, bestCrop, topCrops, sharpness } from './score.js';
 import { grid, buildScene, meanLuma, lift, liftCanvas, analyzeFrame } from './scene.js';
 
@@ -14,7 +14,7 @@ for (const k of ['log', 'info', 'warn', 'debug', 'error']) {
 
 const BASE = new URL('./', import.meta.url).href;
 const MODEL = n => `${BASE}${n}`;
-let files = null, pose = null, objects = null, faceDet = null, face = null, seg = null;
+let files = null, pose = null, objects = null, faceDet = null, face = null, seg = null, magic = null;
 const running = new Map(), loaded = {};
 const say = (log, extra) => self.postMessage({ log, ...extra });
 let ts = 0;
@@ -202,6 +202,26 @@ const H = {
     res.close?.();
     return { w, h, data, coverage: person / f.length };
   },
+};
+
+// "Cut out" a sticker: whatever is under the point (x, y in 0–1) → Uint8 alpha mask.
+H.cutout = async ({ bmp, x, y }) => {
+  files ||= await FilesetResolver.forVisionTasks(BASE.slice(0, -1), true);
+  // The single-file Magic Touch model runs on the "legacy" engine; the new
+  // InteractiveSegmenter only accepts a two-model .task bundle.
+  magic ||= await create(InteractiveSegmenterLegacy, 'magic_touch.tflite', { outputConfidenceMasks: true, outputCategoryMask: false });
+  const t0 = performance.now();
+  const res = magic.segment(bmp, { keypoint: { x, y } });
+  bmp.close();
+  const masks = res.confidenceMasks || [];
+  const m = masks[masks.length > 1 ? 1 : 0];
+  const f = m.getAsFloat32Array(), w = m.width, h = m.height;
+  const data = new Uint8Array(w * h);
+  let on = 0;
+  for (let i = 0; i < f.length; i++) { const v = Math.min(1, Math.max(0, (f[i] - 0.25) / 0.5)); data[i] = Math.round(v * 255); on += f[i] > 0.5; }
+  res.close?.();
+  say(`cutout ${w}×${h} in ${Math.round(performance.now() - t0)} ms, ${Math.round((100 * on) / f.length)}% selected`);
+  return { w, h, data, coverage: on / f.length };
 };
 
 self.onmessage = async ({ data }) => {

@@ -1415,11 +1415,13 @@ function show(name) {
 
 // ============================================================ settings sheet
 const LICENSES = [
-  ['MediaPipe Tasks Vision (pose, face, object, person segmentation)', 'Apache License 2.0 · Google LLC'],
+  ['MediaPipe Tasks Vision (pose, face, object, person segmentation, Magic Touch cut-out model)', 'Apache License 2.0 · Google LLC'],
   ['TensorFlow.js core, CPU backend and TFLite runtime', 'Apache License 2.0 · Google LLC'],
   ['NIMA aesthetic model (MobileNet), idealo/image-quality-assessment via litert-community', 'Apache License 2.0'],
   ['qrcode-generator', 'MIT License · Kazuhiko Arase'],
-  ['Lens app, film looks, icons and artwork', 'Original work'],
+  ['Fonts: Archivo Black, Nunito, Bebas Neue, Playfair Display, Abril Fatface, Pacifico, Lobster, Caveat, Righteous, Monoton, Space Mono', 'SIL Open Font License 1.1 · their designers'],
+  ['Fonts: Permanent Marker, Special Elite', 'Apache License 2.0 · Font Diner / Astigmatic'],
+  ['Lens app, film looks, frames, 64 stickers, effects, icons and artwork', 'Original work'],
 ];
 function openSettings() {
   openSheet(async (s, close) => {

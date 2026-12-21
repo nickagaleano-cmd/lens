@@ -28,8 +28,14 @@ export const DEFAULT_EDITS = Object.freeze({
   bokeh: 0, bgExp: 0,
   masks: [],
   geo: { rot: 0, flip: false, straighten: 0, crop: { x: 0, y: 0, w: 1, h: 1 } },
-  border: 'none',
+  border: 'none', // legacy (before frames); migrated to frame.id
+  // creative tools (creative.js): frame, effects, Instagram size, sticker/text/drawing layers
+  frame: { id: 'none', size: 100, color: null, radius: null, shadow: null },
+  fx: { leak: 0, dust: 0, burn: 0, glow: 0, duo: 0, glitch: 0, halftone: 0, motion: 0, duoPair: 0, motionDir: 0 },
+  size: { id: 'orig', fit: 'fill', bg: 'blur', color: '#ffffff', n: 3, ar: '4:5', px: 0.5, py: 0.5 },
+  layers: [],
 });
+const LEGACY_BORDER = { white: 'white', black: 'black', polaroid: 'polaroid', film: 'film35', specs: 'specs' };
 export const freshEdits = () => structuredClone(DEFAULT_EDITS);
 // Upgrades older edit objects (v1 had no curves/HSL/masks) without losing anything.
 export function normalizeEdits(e) {
@@ -38,14 +44,15 @@ export function normalizeEdits(e) {
   for (const k of Object.keys(d)) {
     if (e[k] === undefined || k === 'v') continue;
     if (k === 'geo') d.geo = { ...d.geo, ...e.geo, crop: { ...d.geo.crop, ...e.geo?.crop } };
-    else if (k === 'curves' || k === 'split') d[k] = { ...d[k], ...structuredClone(e[k]) };
+    else if (k === 'curves' || k === 'split' || k === 'frame' || k === 'fx' || k === 'size') d[k] = { ...d[k], ...structuredClone(e[k]) };
     else d[k] = structuredClone(e[k]);
   }
+  if (d.border !== 'none') { if (d.frame.id === 'none' && LEGACY_BORDER[d.border]) d.frame.id = LEGACY_BORDER[d.border]; d.border = 'none'; }
   return d;
 }
 // Keys that make up a "look" (copy/paste, custom presets). Geometry, masks and
 // portrait blur are specific to one photo.
-export const LOOK_KEYS = Object.keys(DEFAULT_EDITS).filter(k => !['v', 'geo', 'masks', 'bokeh', 'bgExp', 'border'].includes(k));
+export const LOOK_KEYS = Object.keys(DEFAULT_EDITS).filter(k => !['v', 'geo', 'masks', 'bokeh', 'bgExp', 'border', 'frame', 'fx', 'size', 'layers'].includes(k));
 export const isNeutral = e => JSON.stringify(normalizeEdits(e)) === JSON.stringify(DEFAULT_EDITS);
 
 // ---------- shaders ----------
