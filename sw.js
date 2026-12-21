@@ -3,34 +3,34 @@
 // the first visit. VERSION is a content hash, so any change installs a clean
 // new cache and the old one is deleted. Built by tools/build-pages.mjs
 // <precache>
-const VERSION = 'lens-f5016aaddf';
+const VERSION = 'lens-fc88beb7df';
 const PRECACHE = [
-  ['./', 11145, 'ab78e0d952dd9f1c'],
+  ['./', 11224, 'e0d354c675fb1584'],
   ['aesthetic-worker.js', 2028, '30f56a9c5b2e013d'],
   ['aesthetic.js', 1861, '6a6576f39d123904'],
   ['aimask.js', 4295, '3ef96f8e12e4a733'],
-  ['app.js', 70273, 'd14fb4c617e05dd2'],
+  ['app.js', 75455, 'e877c3bb5a075fc2'],
   ['backup.js', 7812, 'abfb758d6e25bc87'],
   ['blaze_face_short_range.tflite', 229746, 'b4578f35940bf5a1'],
   ['borders.js', 5170, '188c1205e2258e6e'],
   ['camera.js', 8665, 'aecfe8d0aaf4c043'],
   ['curves.js', 4998, 'b93b7d50be60d049'],
   ['db.js', 4598, '0c9a4c691030159c'],
-  ['editor.js', 47223, '51e9b7f02c1a810d'],
+  ['editor.js', 47420, 'f45bc3d5cdc3c7e8'],
   ['efficientdet_lite0.tflite', 4602795, '0720bf247bd76e65'],
   ['enhance.js', 2799, 'be60f637ec110bf7'],
   ['face_landmarker.task', 3758596, '64184e229b263107'],
   ['favicon-32.png', 387, '7414a6cbfbb21933'],
-  ['first-launch.js', 5335, '8adabe4af96eef9f'],
+  ['first-launch.js', 6220, '861cfbb6f5a73042'],
   ['frames.js', 3475, 'a889a6a8065168d2'],
   ['framing.js', 6370, 'fd4f944a1183dad7'],
   ['gl.js', 33461, 'be9e66e36056ab26'],
   ['icon-180.png', 2241, 'ba97fe5db851a4ac'],
   ['icon-192.png', 2506, '4f7450841e7a54f7'],
   ['icon-512.png', 9313, 'a2144aa9cca0441a'],
-  ['index.html', 11145, 'ab78e0d952dd9f1c'],
+  ['index.html', 11224, 'e0d354c675fb1584'],
   ['install.js', 3834, '1bd1ec6ede426460'],
-  ['library.js', 38024, 'eb0c6f0698bcdf96'],
+  ['library.js', 38470, '244660ec635664fa'],
   ['lut-amber.png', 718281, 'd72f0cf76429501e'],
   ['lut-bloom.png', 777426, 'be68bf88aec054d7'],
   ['lut-chalk.png', 20511, '14b0049e1a9e1fb9'],
@@ -51,6 +51,7 @@ const PRECACHE = [
   ['pose_landmarker_lite.task', 5777746, '59929e1d1ee95287'],
   ['poses.js', 3775, '91f15ec5bc2556e7'],
   ['presets.js', 3636, 'e6a8906157c3bb36'],
+  ['qrcode.js', 56694, '18ae399f81182bc9'],
   ['render.js', 5588, 'dd7da332f789f160'],
   ['score.js', 19067, 'b2b8ef91a91b76c6'],
   ['selfie_segmenter.tflite', 249537, '191ac9529ae506ee'],
@@ -66,7 +67,7 @@ const PRECACHE = [
   ['splash-1320x2868.png', 25465, '411d2cfab948d4ee'],
   ['splash-750x1334.png', 9042, '15537b83d09b21d5'],
   ['splash-828x1792.png', 11863, '1e52058eb830d13e'],
-  ['style.css', 42969, 'bc3c500861ead19c'],
+  ['style.css', 49219, '8dfc5a9c2464de05'],
   ['tf-backend-cpu.min.js', 132422, '4f232e90455e04cc'],
   ['tf-core.min.js', 294062, '0924438788ff7da5'],
   ['tf-tflite.min.js', 1219490, '2fb09bf069728bf4'],
@@ -78,6 +79,7 @@ const PRECACHE = [
   ['vision_bundle.mjs', 155990, 'fb0c02c296f44ce0'],
   ['vision_wasm_module_internal.js', 336662, 'd299962494903617'],
   ['vision_wasm_module_internal.wasm', 14665738, 'a269e84b12aefc93'],
+  ['welcome.js', 6594, 'f868b21f52427c2e'],
 ];
 // </precache>
 const URLS = PRECACHE.map(p => p[0]);
@@ -132,7 +134,9 @@ self.addEventListener('install', e => {
         if (Date.now() - last > 250 || !queue.length) { last = Date.now(); report({ type: 'progress', bytes, total: TOTAL, version: VERSION }); }
       }
     }));
-    await self.skipWaiting();
+    // A first install activates at once. An update waits until the app says so
+    // (on a fresh launch, or when you tap "Update available"), so a running page
+    // never mixes files from two versions.
   })());
 });
 
@@ -152,6 +156,7 @@ async function cacheStatus() {
 }
 
 self.addEventListener('message', async e => {
+  if (e.data?.type === 'skipWaiting') { self.skipWaiting(); return; }
   if (e.data?.type === 'status') e.source?.postMessage(await cacheStatus());
 });
 

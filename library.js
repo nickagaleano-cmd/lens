@@ -428,7 +428,17 @@ function exportSheet(recs) {
       store.set('exFormat', opts.format); store.set('exSize', opts.size);
       const files = [];
       try {
-        for (const r of recs) { toast(recs.length > 1 ? `Rendering ${files.length + 1} of ${recs.length}…` : 'Rendering…', 60000); files.push(await exportFile(r, opts)); }
+        const withOriginal = store.get('withOriginal', false);
+        let n = 0;
+        for (const r of recs) {
+          toast(recs.length > 1 ? `Rendering ${++n} of ${recs.length}…` : 'Rendering…', 60000);
+          files.push(await exportFile(r, opts));
+          // Settings › "Save original + edited": the untouched original goes along too
+          if (withOriginal) {
+            const o = await getOriginal(r.id);
+            if (o) files.push(new File([o], `lens-${r.id}-original.${(o.type || 'image/jpeg').split('/')[1].replace('jpeg', 'jpg')}`, { type: o.type || 'image/jpeg' }));
+          }
+        }
       } catch { toast('Export failed — try a smaller size'); return; }
       shareFiles(files);
     };

@@ -10,11 +10,21 @@ const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform 
 const inAppBrowser = isIOS && !/Safari\//.test(navigator.userAgent);
 const SHARE = '<svg class="i inline" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v11M8 7.5l4-4 4 4"/><path d="M8.5 11H6.5v9.5h11V11h-2"/></svg>';
 
-export function firstLaunch() {
+// Animated "Share → Add to Home Screen" guide (iOS) — CSS only, honours reduced motion.
+const A2HS = `<div class="a2hs" aria-hidden="true">
+    <div class="a2hs-sheet"><div class="a2hs-row"><span>Add to Home Screen</span><i class="plus"></i></div></div>
+    <div class="a2hs-bar"><span class="a2hs-share">${SHARE}</span></div>
+  </div>`;
+
+export async function firstLaunch() {
   let seen = null;
   try { seen = localStorage.getItem(KEY); } catch { /* private mode */ }
   // the Home Screen app goes straight to the camera (a 2 s toast says when it's offline-ready)
   if (seen || isStandalone() || location.protocol === 'file:') return;
+  // On a computer, first offer the QR code to open Lens on a phone.
+  const welcome = await import('./welcome.js').catch(() => null);
+  const where = welcome?.isDesktop() ? 'this computer' : 'this phone';
+  if (where === 'this computer') await welcome.desktopPage();
 
   const el = document.createElement('div');
   el.id = 'first-launch';
@@ -24,7 +34,8 @@ export function firstLaunch() {
   el.innerHTML = `<div class="fl-body">
       <div class="logo"></div>
       <h1 id="fl-title">Setting up Lens</h1>
-      <p data-sub>Saving everything to this phone so it works with no internet.</p>
+      <p class="pitch">A smart camera that helps you frame every shot. Private, offline, free.</p>
+      <p data-sub>Saving everything to ${where} so it works with no internet.</p>
       <div class="fl-track"><i></i></div>
       <small data-progress aria-live="polite">Starting the offline download…</small>
       <ol data-steps hidden></ol>
@@ -68,13 +79,14 @@ export function firstLaunch() {
     bar.style.transform = 'scaleX(1)';
     $('.fl-track').classList.add('done');
     title.textContent = 'Ready offline ✓';
-    sub.textContent = `All ${d.files} files (${fmtBytes(d.total)}) are saved on this phone. Lens now works with no internet.`;
+    sub.textContent = `All ${d.files} files (${fmtBytes(d.total)}) are saved on ${where}. Lens now works with no internet.`;
     progress.textContent = '';
     if (!isStandalone()) {
       steps.hidden = false;
       steps.innerHTML = isIOS
-        ? `<li>Tap <b>Share</b> ${SHARE} in Safari’s toolbar, then <b>Add to Home Screen</b>.</li><li>Open <b>Lens</b> from your Home Screen.</li>`
-        : '<li>Open your browser menu › <b>Install app</b> or <b>Add to Home screen</b>.</li>';
+        ? `<li>Tap <b>Share</b> ${SHARE} in Safari’s toolbar.</li><li>Scroll down and tap <b>Add to Home Screen</b>, then <b>Add</b>.</li><li>Open <b>Lens</b> from your Home Screen.</li>`
+        : '<li>Open your browser menu <b>⋮</b>.</li><li>Tap <b>Install app</b> or <b>Add to Home screen</b>.</li><li>Open <b>Lens</b> from your home screen.</li>';
+      if (isIOS) steps.insertAdjacentHTML('beforebegin', A2HS);
     }
     go.hidden = false;
     go.focus();

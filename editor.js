@@ -188,7 +188,8 @@ export class Editor {
     const stage = $('#ed-stage');
     const availW = stage.clientWidth - 24, availH = stage.clientHeight - 24;
     if (availW < 10 || availH < 10) return;
-    const dpr = Math.min(devicePixelRatio || 1, 3);
+    // low-end phones preview at 2× (exports are always full resolution)
+    const dpr = Math.min(devicePixelRatio || 1, (navigator.hardwareConcurrency || 8) <= 4 ? 2 : 3);
     const fit = Math.min((availW * dpr) / iw, (availH * dpr) / ih, 1);
     const ow = Math.max(1, Math.round(iw * fit)), oh = Math.max(1, Math.round(ih * fit));
     const showMask = tab === 'masks' && this.showMask ? this.maskIdx : -1;
@@ -870,6 +871,7 @@ export class Editor {
 
   // ---------- preset thumbnails ----------
   async _makePresetThumbs() {
+    if (!this.small) return; // editor closed while opening
     const size = 128, rec = this.rec;
     const e = structuredClone(this.e);
     e.border = 'none'; e.masks = []; e.bokeh = 0; e.bgExp = 0;
@@ -883,7 +885,7 @@ export class Editor {
     await withShared(async r => {
       r.setImage(this.small, this.small.width, this.small.height);
       for (const [id, ed] of jobs) {
-        if (this.rec !== rec) break;
+        if (this.rec !== rec || !this.small) break;
         try {
           await r.setLut(ed.preset);
           r.render(ed, size, size);

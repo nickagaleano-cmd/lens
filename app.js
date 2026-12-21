@@ -94,15 +94,26 @@ addEventListener('resize', () => requestAnimationFrame(layout));
 navigator.storage?.persist?.().catch(() => {});
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-  // A new version took over: reload now if we're on the camera, otherwise as
-  // soon as you return to it (never mid-edit).
-  const hadController = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.register('sw.js').catch(() => {});
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (!hadController) return;
-    if (screen === 'camera') { try { sessionStorage.setItem('lens:updated', '1'); } catch { /* private mode */ } location.reload(); }
-    else { pendingReload = true; toast('Lens updated — it’ll refresh when you go back to the camera', 3500); }
-  });
+  // Updates: a new version downloads in the background (only changed files) and
+  // waits. Right after launch it's applied at once; later a banner offers
+  // "Update available — tap to refresh", so nothing changes mid-edit.
+  const hadController = !!navigator.serviceWorker.controller, launchedAt = performance.now();
+  const apply = w => { try { sessionStorage.setItem('lens:updated', '1'); } catch { /* private mode */ } w.postMessage({ type: 'skipWaiting' }); };
+  const offer = w => {
+    if (!hadController || !w) return;
+    if (performance.now() - launchedAt < 4000 && screen === 'camera') { apply(w); return; }
+    const b = $('#update-banner');
+    b.hidden = false;
+    b.onclick = () => { b.hidden = true; apply(w); };
+  };
+  navigator.serviceWorker.register('sw.js').then(reg => {
+    if (reg.waiting) offer(reg.waiting);
+    reg.addEventListener('updatefound', () => {
+      const w = reg.installing;
+      w?.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) offer(w); });
+    });
+  }).catch(() => {});
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) location.reload(); });
   navigator.serviceWorker.addEventListener('message', ({ data }) => { if (data?.type === 'status') onOfflineStatus(data); });
   navigator.serviceWorker.startMessages?.();
   navigator.serviceWorker.ready.then(r => r.active?.postMessage({ type: 'status' }));
@@ -255,6 +266,8 @@ async function startCamera(facing = cam.facing) {
       if (S.ev) setEv(S.ev, false);
       syncEvRow();
       if (wantsVision()) initVision();
+      syncDeviceControls();
+      if (isStandalone()) import('./welcome.js').then(m => m.tour()).catch(() => {});
     } catch (e) {
       camRunning = false;
       showStart(e);
@@ -264,6 +277,14 @@ async function startCamera(facing = cam.facing) {
   })();
   return camStarting;
 }
+// Only show buttons that apply to this device's cameras.
+async function syncDeviceControls() {
+  try {
+    const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    $('#flip').hidden = !cam.demo && cams.length < 2;
+  } catch { /* keep defaults */ }
+}
+
 function stopCamera() {
   cam.stop(); camRunning = false; framer.reset(); zebraMask = null; result = null;
   octx.clearRect(0, 0, overlay.width, overlay.height);
@@ -271,9 +292,18 @@ function stopCamera() {
 }
 
 function showStart(e) {
+  if (e?.name === 'NotAllowedError') {
+    $('#start-msg').innerHTML = 'Lens needs your camera to take photos. It was blocked — here’s how to turn it back on:';
+    import('./welcome.js').then(m => { if (!$('#start .help')) $('#start-msg').insertAdjacentHTML('afterend', m.cameraHelp(isStandalone())); }).catch(() => {});
+    $('#start-btn').textContent = 'Try again';
+    $('#start').hidden = false;
+    return;
+  }
+  $('#start .help')?.remove();
+  $('#start-btn').textContent = 'Turn on camera';
   const msg = {
     NotAllowedError: 'Camera access was blocked. Allow it when asked, or in Settings › Safari › Camera.',
-    NotFoundError: 'No camera was found on this device.',
+    NotFoundError: 'No camera was found on this device. You can still edit photos from your library.',
     NotReadableError: 'The camera is busy in another app. Close it and try again.',
     InsecureError: 'Lens needs to be opened over HTTPS to use the camera.',
     Stalled: 'The camera stopped. Tap below to turn it back on.',
@@ -812,10 +842,10 @@ async function focusAt(X, Y) {
 
 // ============================================================ motion: level + "is the phone moving?"
 let motionOn = false, roll = 0, rollRaf = 0, wasFlat = false, levelKnown = false, lastMoveAt = 0, lastFastAt = 0;
-async function enableMotion() {
+async function enableMotion(asked = false) {
   if (motionOn || !('DeviceMotionEvent' in window)) return;
   try {
-    if (typeof DeviceMotionEvent.requestPermission === 'function' && (await DeviceMotionEvent.requestPermission()) !== 'granted') { toast('Motion access denied — the level can’t show', 2500); return; }
+    if (typeof DeviceMotionEvent.requestPermission === 'function' && (await DeviceMotionEvent.requestPermission()) !== 'granted') { if (asked) toast('Motion access is off, so the level can’t show', 2500); return; }
   } catch { return; }
   motionOn = true;
   addEventListener('devicemotion', onMotion);
@@ -852,11 +882,15 @@ let lastT = performance.now(), lastSend = 0, busy = false, result = null, vError
 const anaCanvas = makeCanvas(2, 2), anaCtx = anaCanvas.getContext('2d');
 
 // Adaptive rate: fast while the phone (or scene) moves, slow when still.
+// Low-end phones: if analysing a frame is slow, analyse less often, on a
+// smaller image, and skip the live aesthetic model, instead of lagging.
+let anaMs = 0, lowPower = (navigator.hardwareConcurrency || 8) <= 4;
 function analysisInterval(now) {
+  const k = lowPower ? 2 : 1;
   const moving = now - lastMoveAt < 800;
-  if (moving) return 70;
-  if (now - lastMoveAt > 2500) return framingOn() || S.pose ? 400 : 500;
-  return 160;
+  if (moving) return 70 * k;
+  if (now - lastMoveAt > 2500) return (framingOn() || S.pose ? 400 : 500) * k;
+  return 160 * k;
 }
 
 function tick(now) {
@@ -884,7 +918,7 @@ async function sendFrame(now) {
     const vx0 = clamp(Math.min(ax, bx), 0, g.VW), vx1 = clamp(Math.max(ax, bx), 0, g.VW), vy0 = clamp(Math.min(ay, by), 0, g.VH), vy1 = clamp(Math.max(ay, by), 0, g.VH);
     const [sx0, sy0] = videoToScreen(cam.mirrored ? vx1 : vx0, vy0, g), [sx1, sy1] = videoToScreen(cam.mirrored ? vx0 : vx1, vy1, g);
     const E = { x: Math.min(sx0, sx1), y: Math.min(sy0, sy1), w: Math.abs(sx1 - sx0), h: Math.abs(sy1 - sy0) };
-    const vw = vx1 - vx0, vh = vy1 - vy0, s = Math.min(1, 480 / Math.max(vw, vh));
+    const vw = vx1 - vx0, vh = vy1 - vy0, s = Math.min(1, (lowPower ? 320 : 480) / Math.max(vw, vh));
     const w = Math.max(16, Math.round(vw * s)), h = Math.max(16, Math.round(vh * s));
     if (anaCanvas.width !== w || anaCanvas.height !== h) { anaCanvas.width = w; anaCanvas.height = h; }
     anaCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -897,6 +931,8 @@ async function sendFrame(now) {
     const res = await call('frame', { bmp, vf: vfr, mode: S.mode, prev: framer.raw, want }, [bmp]);
     vErrors = 0;
     const t = performance.now();
+    anaMs = anaMs ? anaMs * 0.9 + (t - now) * 0.1 : t - now;
+    if (!lowPower && anaMs > 160) lowPower = true;
     if (res.motion > 7) lastMoveAt = t;
     if (res.motion > 16) lastFastAt = t;
     lastLuma = res.luma ?? 128;
@@ -928,7 +964,7 @@ function applyAesPick(res, t) {
   if (m) res.crop = m.c;
 }
 async function scoreAesthetics(res, t) {
-  if (aesBusy || !aestheticReady() || !res.alts || res.alts.length < 2 || t - lastAes < 2500 || t - lastFastAt < 600 || t - camStartedAt < 4000) return;
+  if (lowPower || aesBusy || !aestheticReady() || !res.alts || res.alts.length < 2 || t - lastAes < 2500 || t - lastFastAt < 600 || t - camStartedAt < 4000) return;
   aesBusy = true; lastAes = t;
   try {
     const A = anaCanvas.width / anaCanvas.height, alts = res.alts;
@@ -1352,47 +1388,85 @@ function show(name) {
 }
 
 // ============================================================ settings sheet
+const LICENSES = [
+  ['MediaPipe Tasks Vision (pose, face, object, person segmentation)', 'Apache License 2.0 · Google LLC'],
+  ['TensorFlow.js core, CPU backend and TFLite runtime', 'Apache License 2.0 · Google LLC'],
+  ['NIMA aesthetic model (MobileNet), idealo/image-quality-assessment via litert-community', 'Apache License 2.0'],
+  ['qrcode-generator', 'MIT License · Kazuhiko Arase'],
+  ['Lens app, film looks, icons and artwork', 'Original work'],
+];
 function openSettings() {
   openSheet(async (s, close) => {
-    const row = (label, sub, key) => `<div class="row"><div>${label}<small>${sub}</small></div><button class="toggle ${S[key] ? 'on' : ''}" data-k="${key}" role="switch" aria-checked="${S[key]}" aria-label="${label}"></button></div>`;
+    const row = (label, sub, key, on = S[key]) => `<div class="row"><div>${label}<small>${sub}</small></div><button class="toggle ${on ? 'on' : ''}" data-k="${key}" role="switch" aria-checked="${!!on}" aria-label="${label}"></button></div>`;
     s.innerHTML = `<h2>Settings</h2>
+      <div class="privacy">${icon('lock')}<p><b>Photos never leave your phone.</b> No accounts, no tracking, no ads. After the first open, Lens never uses the internet.</p></div>
+      <h3 class="sec">Camera</h3>
+      ${row('Framing guide', 'The yellow box that suggests the best shot', 'guide')}
+      <div class="row"><div>Grid<small data-grid></small></div><button class="btn small" data-grid-btn>Change</button></div>
       ${row('Level', 'Horizon line from the motion sensor', 'level')}
-      ${row('Histogram', 'RGB histogram; red edge = clipped highlights', 'hist')}
+      ${row('Histogram', 'Brightness graph; red edge = clipped highlights', 'hist')}
       ${row('Zebras', 'Stripes over blown-out highlights', 'zebra')}
       ${row('Shutter sound', 'Follows the silent switch', 'sound')}
-      <div class="row"><div>Offline<small data-off>Checking…</small></div></div>
+      <h3 class="sec">Saving</h3>
+      ${row('Save original + edited', 'Exports include the untouched original too', 'withOriginal', store.get('withOriginal', false))}
+      <div class="row"><div>Storage<small data-st>Checking…</small></div><button class="btn small" data-backup>Back up</button></div>
+      <h3 class="sec">About</h3>
+      <div class="row"><div>Version<small data-ver>Checking…</small></div></div>
       <div class="row" data-inst hidden><div>Home Screen app<small>Install Lens so it opens full-screen and offline</small></div><button class="btn small" data-inst-btn>How</button></div>
-      <div class="row"><div>Storage<small data-st>Checking…</small></div></div>
-      <h2 style="margin-top:18px">What a web camera can’t do on iPhone</h2>
-      <ul>
-        <li>No RAW/ProRAW, Deep Fusion or Smart HDR — photos are frames from the live video stream, running at <b data-res>—</b>.</li>
-        <li>No manual ISO, shutter speed or focus distance. Exposure bias and WB lock are real only where Safari exposes them; otherwise exposure is saved as an editable edit.</li>
-        <li>Night mode stacks 6 video frames in software — less noise, but nowhere near Apple’s Night mode.</li>
-        <li>Portrait blur uses on-device person segmentation, not depth: hair edges can be soft, and it only works on people.</li>
-        <li>Lens switching: .5× uses the ultra-wide when Safari lists it; 2×/3× use hardware zoom where supported, otherwise a crop.</li>
-        <li>No volume-button shutter, Live Photos, or saving straight to Photos — use Share › Save Image.</li>
-      </ul>
-      <div class="btns"><button class="btn" data-close>Close</button></div>`;
+      <div class="row"><div>Welcome tour<small>The three intro screens</small></div><button class="btn small" data-tour>Show</button></div>
+      <div class="row"><div>Licenses<small>Open-source parts inside Lens</small></div><button class="btn small" data-lic>View</button></div>
+      <details class="limits"><summary>What a web camera can’t do on iPhone</summary><ul>
+        <li>No RAW/ProRAW, Deep Fusion or Smart HDR: photos come from the live video stream (<b data-res>—</b>).</li>
+        <li>No manual ISO, shutter speed or focus distance; exposure is saved as an edit when Safari doesn’t expose it.</li>
+        <li>Night mode stacks video frames in software, and portrait blur uses person detection, not depth.</li>
+        <li>No volume-button shutter or Live Photos; save to Photos with Share › Save Image.</li>
+      </ul></details>
+      <div class="btns"><button class="btn" data-close>Done</button></div>`;
+    const gridLabel = () => ({ off: 'Off', thirds: 'Rule of thirds', golden: 'Golden ratio', center: 'Centre cross' }[S.grid]);
+    $('[data-grid]', s).textContent = gridLabel();
+    $('[data-grid-btn]', s).onclick = () => { S.grid = cycle(GRIDS, S.grid); save('grid'); syncChips(); drawGrid(); $('[data-grid]', s).textContent = gridLabel(); };
     $$('.toggle', s).forEach(t => (t.onclick = () => {
       const k = t.dataset.k;
-      S[k] = !S[k]; save(k);
-      t.classList.toggle('on', S[k]); t.setAttribute('aria-checked', S[k]);
-      if (k === 'level') { if (S[k]) enableMotion(); else $('#level').hidden = true; }
-      if (k === 'hist') $('#hist').hidden = !S.hist;
+      const v = k === 'withOriginal' ? !store.get(k, false) : !S[k];
+      if (k === 'withOriginal') store.set(k, v); else { S[k] = v; save(k); }
+      t.classList.toggle('on', v); t.setAttribute('aria-checked', v);
+      if (k === 'guide') { if (v) { lastSend = 0; initVision(); } hintKey = '-'; syncFrameTools(); syncChips(); }
+      if (k === 'level') { if (v) enableMotion(true); else $('#level').hidden = true; }
+      if (k === 'hist') $('#hist').hidden = !v;
       if (k === 'zebra') zebraMask = null;
-      if ((k === 'hist' || k === 'zebra') && S[k]) initVision();
+      if ((k === 'hist' || k === 'zebra') && v) initVision();
     }));
     $('[data-close]', s).onclick = () => close();
+    $('[data-tour]', s).onclick = () => { close(); import('./welcome.js').then(m => m.tour({ force: true })); };
+    $('[data-backup]', s).onclick = async () => { close(); (await lib()).openLibrary(); toast('Library › ⋯ › Back up library makes a full backup file', 3500); };
+    $('[data-lic]', s).onclick = () => openSheet((l, done) => {
+      l.innerHTML = `<h2>Licenses</h2><p>Lens is built with these open-source parts, all bundled on your phone:</p><div class="lic">${LICENSES.map(([n, t]) => `<div class="row"><div>${n}<small>${t}</small></div></div>`).join('')}</div>
+        <p class="tool-note">Full license texts ship with the app files (mediapipe-NOTICE.txt, tflite-NOTICE.txt, qrcode-NOTICE.txt).</p><div class="btns"><button class="btn" data-ok>Close</button></div>`;
+      $('[data-ok]', l).onclick = () => done();
+    });
     if (!isStandalone()) {
       $('[data-inst]', s).hidden = false;
       $('[data-inst-btn]', s).onclick = () => import('./install.js').then(m => m.showInstall({ force: true }));
     }
-    $('[data-res]', s).textContent = video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : 'n/a (camera off)';
-    $('[data-off]', s).textContent = offline.complete ? `Ready — works with no connection (${offline.version})` : 'Still downloading for offline use…';
+    $('[data-res]', s).textContent = video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : 'camera off';
+    $('[data-ver]', s).textContent = offline.version ? `${offline.version.replace('lens-', '')}${offline.complete ? ' · works offline ✓' : ' · still downloading for offline use'}` : 'Not installed for offline use yet';
     const { storageLine } = await lib();
     $('[data-st]', s).textContent = await storageLine();
   });
 }
+
+// Friendly messages instead of silent failures (at most one every 20 s).
+let lastOops = 0;
+function oops(err) {
+  const m = String(err?.message || err || '');
+  if (/AbortError|play\(\)|NotAllowedError|ResizeObserver|cancel/i.test(m)) return;
+  if (err?.name === 'QuotaExceededError' || /quota/i.test(m)) { toast('Storage is full — delete some photos or make a backup', 4000); return; }
+  if (performance.now() - lastOops < 20000) return;
+  lastOops = performance.now();
+  toast('Something went wrong, but your photos are safe', 2500);
+}
+addEventListener('error', e => oops(e.error || e.message));
+addEventListener('unhandledrejection', e => oops(e.reason));
 
 // ============================================================ start
 try { if (sessionStorage.getItem('lens:updated')) { sessionStorage.removeItem('lens:updated'); setTimeout(() => toast('Lens updated ✓', 2000), 600); } } catch { /* private mode */ }
