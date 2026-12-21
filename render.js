@@ -72,11 +72,15 @@ export async function makeThumb(canvas, size = 320) {
   return canvasToBlob(c, 'image/jpeg', 0.8);
 }
 
+// Long side of the viewer preview: the phone's screen in device pixels (a fixed
+// 1600 px was stretched ~1.7× on 3× screens, which looked blurry).
+export const previewSide = () => Math.min(3200, Math.max(2048, Math.round(Math.max(screen.width, screen.height) * Math.min(devicePixelRatio || 1, 3))));
+
 // Preview (screen-size, edited, with border) + thumbnail blobs for a record.
 export function makeDerived(rec, source) {
   return retrying(async cap => {
-    const prev = await renderPhoto(rec, { maxSide: 1600, source, cap });
-    const [preview, thumb] = await Promise.all([canvasToBlob(prev, 'image/jpeg', 0.88), makeThumb(prev)]);
+    const prev = await renderPhoto(rec, { maxSide: previewSide(), source, cap });
+    const [preview, thumb] = await Promise.all([canvasToBlob(prev, 'image/jpeg', 0.92), makeThumb(prev)]);
     freeCanvas(prev);
     return { preview, thumb };
   });
@@ -93,6 +97,12 @@ export const EXPORT_SIZES = [
 export async function exportFile(rec, { format = 'jpeg', size = 'full' } = {}) {
   const maxSide = size === '2048' ? 2048 : size === 'full' ? Infinity : 2400;
   const png = format === 'png';
+  const tag = size === 'full' ? '' : `_${size}`, name = `Lens_${stamp(rec.created)}${tag}.${png ? 'png' : 'jpg'}`;
+  // No edits, full size, same format: the original file itself — pixel-identical, never re-encoded.
+  if (size === 'full' && isNeutral(rec.edits)) {
+    const orig = await getOriginal(rec.id);
+    if (orig?.type === (png ? 'image/png' : 'image/jpeg')) return new File([orig], name, { type: orig.type, lastModified: rec.created });
+  }
   const blob = await retrying(async cap => {
     let canvas = await renderPhoto(rec, { maxSide, cap });
     if (size === 'ig' || size === 'story') {
@@ -103,8 +113,7 @@ export async function exportFile(rec, { format = 'jpeg', size = 'full' } = {}) {
     try { return await canvasToBlob(canvas, png ? 'image/png' : 'image/jpeg', 0.95); }
     finally { freeCanvas(canvas); }
   });
-  const tag = size === 'full' ? '' : `_${size}`;
-  return new File([blob], `Lens_${stamp(rec.created)}${tag}.${png ? 'png' : 'jpg'}`, { type: blob.type, lastModified: rec.created });
+  return new File([blob], name, { type: blob.type, lastModified: rec.created });
 }
 
 // Instagram feed: 1080 wide, aspect kept within 4:5 … 1.91:1 (padded if outside).

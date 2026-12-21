@@ -1,12 +1,14 @@
 // Lens — app shell + camera screen. Library/editor/render code is loaded on
 // demand (and prefetched when idle) so the camera is up as fast as possible.
-import { $, $$, clamp, icon, toast, withSpinner, installTapFeel, store, uid, canvasToBlob, decodeImage, openSheet, shutterSound, primeAudio, makeCanvas, freeCanvas, sleep, onTaps } from './util.js';
+import { $, $$, clamp, icon, toast, withSpinner, installTapFeel, store, uid, canvasToBlob, decodeImage, decodeBitmap, openSheet, shutterSound, primeAudio, makeCanvas, freeCanvas, sleep, onTaps } from './util.js';
 import { Camera, DemoSource } from './camera.js';
 import { Framer } from './framing.js';
 import { MODES, MODE, iou } from './score.js';
 import { aesthetic, aestheticReady, stopAesthetic } from './aesthetic.js';
 import { POSES, figureSVG, poseMatch } from './poses.js';
-import { initVision, visionStatus, onVisionStatus, call, stopVision, segmentPerson } from './vision.js';
+import { initVision, visionStatus, onVisionStatus, call, stopVision, visionBroken, segmentPerson } from './vision.js';
+import { diag, dlog, dset } from './diag.js';
+import { installDebugTaps } from './debug.js';
 import { listPhotos, getOriginal, addPhoto, savePhoto, putMask, pack, unpack } from './db.js';
 
 // ============================================================ settings (remembered)
@@ -48,9 +50,10 @@ const api = { show, openEditor, refreshThumb, screen: () => screen };
 const lib = () => (libMod ||= import('./library.js').then(m => { m.initLibrary(api); return m; }));
 const renderMod = () => import('./render.js');
 const glMod = () => import('./gl.js');
+const sceneMod = () => import('./scene.js');
 
 async function openEditor(rec) {
-  const [{ Editor }, img] = await withSpinner(Promise.all([import('./editor.js'), getOriginal(rec.id).then(b => decodeImage(b))]));
+  const [{ Editor }, img] = await withSpinner(Promise.all([import('./editor.js'), getOriginal(rec.id).then(b => decodeBitmap(b))]));
   editor ||= new Editor({
     onDone: async (r, changed) => {
       if (changed) {
@@ -77,6 +80,7 @@ $('#flip').innerHTML = icon('flip');
 $('#wb-lock').innerHTML = icon('unlock');
 $('#offline-pill').innerHTML = `${icon('offline')}<span>Offline ready</span>`;
 installTapFeel();
+installDebugTaps();
 document.addEventListener('gesturestart', e => e.preventDefault());
 document.addEventListener('dblclick', e => e.preventDefault(), { passive: false });
 // no long-press menus (except in text fields)
@@ -124,6 +128,7 @@ if (!isStandalone()) import('./first-launch.js').then(m => m.firstLaunch()).catc
 let offline = { complete: false, version: '' }, pendingReload = false;
 function onOfflineStatus(d) {
   offline = d;
+  dset('version', `${d.version || 'not cached'}${d.complete ? ' (offline ✓)' : ''}`);
   if (d.complete && store.get('offlineShown') !== d.version) {
     store.set('offlineShown', d.version);
     if (isStandalone()) toast('Ready offline ✓', 2000);
@@ -256,6 +261,9 @@ async function startCamera(facing = cam.facing) {
       snapBase = null; syncFrameTools();
       camRunning = true;
       camStartedAt = performance.now();
+      const st = cam.track?.getSettings?.() || {};
+      dset('camera', `${video.videoWidth}×${video.videoHeight} video, track ${st.width || '?'}×${st.height || '?'} @${Math.round(st.frameRate || 0)} fps, ${cam.facing}/${cam.lens}`);
+      dlog('camera', 'started ' + diag.state.camera);
       cam.track?.addEventListener('ended', () => healCamera());
       countFrames();
       S.facing = facing; save('facing');
@@ -878,15 +886,17 @@ function onMotion(e) {
 }
 
 // ============================================================ analysis loop (worker) + overlay (main, 60 fps)
-let lastT = performance.now(), lastSend = 0, busy = false, result = null, vErrors = 0, zebraMask = null, zebraCanvas = null, hintKey = '', lastLuma = 128;
+let aiMsg = null;
+let lastT = performance.now(), lastSend = 0, busy = false, result = null, vErrors = 0, vRestarts = 0, zebraMask = null, zebraCanvas = null, hintKey = '', lastLuma = 128;
 const anaCanvas = makeCanvas(2, 2), anaCtx = anaCanvas.getContext('2d');
 
 // Adaptive rate: fast while the phone (or scene) moves, slow when still.
 // Low-end phones: if analysing a frame is slow, analyse less often, on a
 // smaller image, and skip the live aesthetic model, instead of lagging.
-let anaMs = 0, lowPower = (navigator.hardwareConcurrency || 8) <= 4;
+let anaMs = 0, anaFrames = 0, lowPower = false; // measured, not guessed: iPhones under-report their cores
 function analysisInterval(now) {
-  const k = lowPower ? 2 : 1;
+  // basic mode runs on the main thread: half the rate keeps the preview smooth
+  const k = (lowPower ? 2 : 1) * (visionStatus() === 'ready' ? 1 : 2);
   const moving = now - lastMoveAt < 800;
   if (moving) return 70 * k;
   if (now - lastMoveAt > 2500) return (framingOn() || S.pose ? 400 : 500) * k;
@@ -899,7 +909,7 @@ function tick(now) {
   lastT = now;
   if (screen !== 'camera' || !camRunning || !cam.ready) return;
   if (stage.clientWidth !== laidOut.w || stage.clientHeight !== laidOut.h) layout();
-  if (!busy && !snapAnim && visionStatus() === 'ready' && wantsVision() && now - lastSend > analysisInterval(now)) sendFrame(now);
+  if (!busy && !snapAnim && wantsVision() && now - lastSend > analysisInterval(now)) sendFrame(now);
   framer.step(dt, now, { roll, levelKnown, zoom: cam.zoom, moving: now - lastFastAt < 450, dark: lastLuma < 14 });
   drawOverlay(now);
   updateHint();
@@ -910,6 +920,7 @@ function tick(now) {
 
 async function sendFrame(now) {
   busy = true; lastSend = now;
+  let ai = false;
   try {
     const g = vgeom(), m = 0.18;
     // viewfinder + margin (so the scorer can suggest "step left")
@@ -924,15 +935,23 @@ async function sendFrame(now) {
     anaCtx.setTransform(1, 0, 0, 1, 0, 0);
     if (cam.mirrored) { anaCtx.translate(w, 0); anaCtx.scale(-1, 1); }
     anaCtx.drawImage(video, vx0, vy0, vw, vh, 0, 0, w, h);
-    const bmp = await createImageBitmap(anaCanvas);
     const vfr = { x: (F.x - E.x) / E.w, y: (F.y - E.y) / E.h, w: F.w / E.w, h: F.h / E.h };
     const want = { framing: guideOn(), pose: !!S.pose, hist: S.hist, zebra: S.zebra };
     const view0 = viewState();
-    const res = await call('frame', { bmp, vf: vfr, mode: S.mode, prev: framer.raw, want }, [bmp]);
-    vErrors = 0;
+    // AI ready → the worker adds people/objects; otherwise (loading, failed)
+    // basic mode frames by horizon and saliency right here, so the box always works.
+    ai = visionStatus() === 'ready';
+    const args = { bmp: ai ? await createImageBitmap(anaCanvas) : anaCanvas, vf: vfr, mode: S.mode, prev: framer.raw, want };
+    const res = ai ? await call('frame', args, [args.bmp]) : (await sceneMod()).analyzeFrame(args);
+    if (ai) vErrors = 0;
+    dset('framing', `${ai ? 'AI' : 'basic'} · ${Math.round(anaMs)} ms/frame · ${res.people ?? 0} people · ${res.crop ? res.kind : 'no subject'}`);
     const t = performance.now();
-    anaMs = anaMs ? anaMs * 0.9 + (t - now) * 0.1 : t - now;
-    if (!lowPower && anaMs > 160) lowPower = true;
+    // The first frames include model warm-up (up to ~1 s); judging the phone
+    // by them switched every device to low-power mode for good.
+    if (++anaFrames > 3) {
+      anaMs = anaMs ? anaMs * 0.9 + (t - now) * 0.1 : t - now;
+      if (!lowPower && anaFrames > 8 && anaMs > 160) { lowPower = true; dlog('ai', `slow analysis (${Math.round(anaMs)} ms) → low-power mode`); }
+    }
     if (res.motion > 7) lastMoveAt = t;
     if (res.motion > 16) lastFastAt = t;
     lastLuma = res.luma ?? 128;
@@ -948,9 +967,15 @@ async function sendFrame(now) {
     }
     if (res.hist) drawHistogram(res.hist, res.clipHi);
     zebraMask = res.zebra ? zebraFrom(res.zebra) : null;
-  } catch {
-    // A broken worker (e.g. GPU context lost after backgrounding) → restart it.
-    if (++vErrors >= 3) { vErrors = 0; stopVision(); initVision(); }
+  } catch (e) {
+    dlog(ai ? 'ai' : 'basic', 'frame failed', e);
+    // A broken worker (e.g. GPU context lost after backgrounding) → restart it,
+    // twice at most; after that basic mode takes over for this session.
+    if (ai && ++vErrors >= 3) {
+      vErrors = 0;
+      if (++vRestarts > 2) visionBroken('frames kept failing');
+      else { stopVision(); initVision(); }
+    }
   } finally { busy = false; }
 }
 
@@ -1092,9 +1117,10 @@ function updateHint() {
   if (S.mode === 'night') h = { key: 'night', text: 'Night · hold still when you shoot', icon: 'moon', muted: true };
   else if (guideOn()) {
     const st = visionStatus();
-    if (st === 'loading' || st === 'idle') h = { key: 'load', text: 'Loading smart framing…', muted: true };
-    else if (st === 'failed') h = { key: 'fail', text: 'Smart framing unavailable — grid still works', muted: true };
-    else h = framer.hint || (framer.target ? null : { key: 'none', text: S.mode === 'landscape' ? 'Looking for the horizon…' : 'Looking for a subject…', muted: true });
+    if (aiMsg && performance.now() < aiMsg.until) h = aiMsg;
+    else if (framer.hint) h = framer.hint;
+    else if (st === 'loading' || st === 'idle') h = { key: 'load', text: 'AI loading…', muted: true };
+    else if (!framer.target) h = { key: 'none', text: S.mode === 'landscape' ? 'Looking for the horizon…' : 'Looking for a subject…', muted: true };
   }
   const key = h ? h.key + h.text : '';
   if (key === hintKey) return;
@@ -1459,6 +1485,7 @@ function openSettings() {
 let lastOops = 0;
 function oops(err) {
   const m = String(err?.message || err || '');
+  dlog('error', m + (err?.stack ? ' @ ' + String(err.stack).split('\n')[1]?.trim() : ''));
   if (/AbortError|play\(\)|NotAllowedError|ResizeObserver|cancel/i.test(m)) return;
   if (err?.name === 'QuotaExceededError' || /quota/i.test(m)) { toast('Storage is full — delete some photos or make a backup', 4000); return; }
   if (performance.now() - lastOops < 20000) return;
@@ -1480,8 +1507,12 @@ layout();
 refreshThumb();
 startCamera();
 requestAnimationFrame(tick);
-onVisionStatus(st => { if (st === 'failed') toast('Smart framing unavailable — grids and capture still work', 3000); });
+// Status of the AI, shown in the hint pill (the box itself works either way).
+onVisionStatus(st => {
+  if (st === 'ready') { anaFrames = 0; aiMsg = { key: 'ai-ready', text: 'AI ready', ok: true, until: performance.now() + 2000 }; }
+  else if (st === 'failed') aiMsg = { key: 'ai-fail', text: 'AI failed — using basic mode', muted: true, until: performance.now() + 5000 };
+});
 // Test hook, only with ?demo=… (the fake camera used for automated checks).
-if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get aesPick() { return aesPick; }, get camRunning() { return camRunning; }, get heals() { return heals; }, get camStartedAt() { return camStartedAt; }, get vfFrames() { return vfFrames; }, get editor() { return editor; }, get result() { return result; } };
+if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get aesPick() { return aesPick; }, get camRunning() { return camRunning; }, get heals() { return heals; }, get camStartedAt() { return camStartedAt; }, get vfFrames() { return vfFrames; }, get editor() { return editor; }, get result() { return result; }, openEditor, lib, show, get screen() { return screen; } };
 // Prefetch the heavier modules once the camera is up (instant later, cached for offline).
 setTimeout(() => { lib(); import('./editor.js'); renderMod(); }, 2500);

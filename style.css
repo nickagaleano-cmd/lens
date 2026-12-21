@@ -647,3 +647,9 @@ img, svg, video, canvas { -webkit-user-drag: none; }
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
   #fly { display: none !important; }
 }
+/* debug panel */
+.sheet .dbg-facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0 0 12px; font-size: .82em; }
+.sheet .dbg-facts dt { color: var(--muted); }
+.sheet .dbg-facts dd { margin: 0; white-space: pre-wrap; word-break: break-word; }
+.sheet .dbg-log { max-height: 40vh; overflow: auto; font: 11px/1.4 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word; background: rgba(255,255,255,.06); padding: 8px; border-radius: 10px; }
+.sheet .row-btns { display: flex; gap: 8px; }

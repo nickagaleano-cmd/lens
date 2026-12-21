@@ -86,7 +86,7 @@ export function pickSubject(mode, scene) {
     else if (pets.length) mode = 'pet';
     else if (things.length) mode = 'food';
     else if (scene.horizon) mode = 'landscape';
-    else if (sal) mode = 'food';
+    else if (sal || scene.spread) mode = 'food';
     else return null;
   }
   if (mode === 'pet' || ((mode === 'portrait' || mode === 'street') && !people.length && pets.length)) {
@@ -108,7 +108,8 @@ export function pickSubject(mode, scene) {
   if (mode === 'food') {
     const o = biggest(things.length ? things : objects);
     if (o) return { mode, kind: 'object', box: o.box, anchor: { x: o.box.x + o.box.w / 2, y: o.box.y + o.box.h / 2 }, headTop: null, facing: 0, joints: null, label: o.label };
-    if (sal) return { mode, kind: 'salient', box: sal.box, anchor: sal.anchor, headTop: null, facing: 0, joints: null };
+    const z = sal || scene.spread;
+    if (z) return { mode, kind: 'salient', box: z.box, anchor: z.anchor, headTop: null, facing: 0, joints: null };
     return null;
   }
   // portrait / fullbody / street
@@ -326,14 +327,17 @@ export function imageStats(rgba, w, h, toGrid) {
     horizon = { gy: hy, angle, strength };
   }
   // saliency: gradient-weighted centroid and spread
-  let sal = null;
+  // `spread` is the same for scenes with detail everywhere (close-ups, texture): too
+  // weak to pick a subject from, but the last resort that keeps the box working.
+  let sal = null, spread = null;
   if (sum > 0) {
     const cx = sx / sum, cy = sy / sum;
     const sdx = Math.sqrt(Math.max(0, sxx / sum - cx * cx)), sdy = Math.sqrt(Math.max(0, syy / sum - cy * cy));
     const conc = 1 - (sdx / w + sdy / h); // higher = more concentrated
-    if (conc > 0.45) sal = { gx: cx, gy: cy, gw: sdx * 2.4, gh: sdy * 2.4, conc };
+    const s = { gx: cx, gy: cy, gw: Math.min(w, sdx * 2.4), gh: Math.min(h, sdy * 2.4), conc };
+    if (conc > 0.45) sal = s; else spread = s;
   }
-  return { L, w, h, mean, boxMean, lumMean, clipMean, horizon, sal };
+  return { L, w, h, mean, boxMean, lumMean, clipMean, horizon, sal, spread };
 }
 
 // Variance of the Laplacian over a region (sharpness), on the luma grid.

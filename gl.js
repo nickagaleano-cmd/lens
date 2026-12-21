@@ -5,6 +5,7 @@
 // adds to the others; none replaces another. Identical shader for screen
 // preview and full-res export.
 import { makeCanvas, clamp } from './util.js';
+import { dlog, dset } from './diag.js';
 
 const IDENT = [[0, 0], [1, 1]];
 export const HSL_COLORS = [
@@ -414,6 +415,7 @@ function hueRGB(h) { // fully saturated hue → rgb offset from grey
   return [f(0) - 0.5, f(8) - 0.5, f(4) - 0.5];
 }
 
+let renderers = 0;
 export class Renderer {
   constructor(canvas = makeCanvas(1, 1)) {
     this.canvas = canvas;
@@ -424,6 +426,11 @@ export class Renderer {
     if (!gl) throw new Error('WebGL is not available');
     this.gl = gl;
     this.maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    this.id = ++renderers;
+    dlog('gl', `renderer #${this.id}: ${this.gl2 ? 'WebGL2' : 'WebGL1'}, max texture ${this.maxTex}`);
+    dset('gl', `${this.gl2 ? 'WebGL2' : 'WebGL1'} · max texture ${this.maxTex}px`);
+    canvas.addEventListener?.('webglcontextlost', () => dlog('gl', `renderer #${this.id}: context LOST`));
+    canvas.addEventListener?.('webglcontextrestored', () => dlog('gl', `renderer #${this.id}: context restored`));
     this.pMain = this._prog(VS_OUT, FS_MAIN, MAIN_U);
     this.pDown = this._prog(VS_FBO, FS_DOWN, ['uSrc', 'uStep', 'uDark']);
     this.pBlur = this._prog(VS_FBO, FS_BLUR, ['uSrc', 'uDir']);
@@ -503,6 +510,7 @@ export class Renderer {
     }
     this.W = W; this.H = H;
     this._blurs();
+    dlog('gl', `renderer #${this.id}: image ${W}×${H}, GL error ${gl.getError()}, lost ${gl.isContextLost()}`);
   }
 
   // Two blurred copies: A ≈ 1/320 of the image (clarity), B ≈ 1/80 (haze, strong bokeh).

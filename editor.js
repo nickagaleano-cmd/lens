@@ -2,7 +2,7 @@
 // (mipmapped), the preview is rendered at screen resolution, and the stored
 // result is only the settings object — re-editable forever.
 import { $, $$, clamp, icon, toast, uid, makeCanvas, freeCanvas, confirmSheet, askText, openSheet, canvasToBlob, onTaps, esc, dimsOf } from './util.js';
-import { Renderer, withShared, outputSize, geoInfo, normalizeEdits, LOOK_KEYS, HSL_COLORS, MASK_ADJ, DEFAULT_EDITS } from './gl.js';
+import { Renderer, withShared, outputSize, geoInfo, geoAffine, normalizeEdits, LOOK_KEYS, HSL_COLORS, MASK_ADJ, DEFAULT_EDITS } from './gl.js';
 import { compose } from './borders.js';
 import { PRESETS, LIGHT, COLOR, SPLIT, GRADE_WHEELS, DETAIL, EFFECTS, SECTION_KEYS, PORTRAIT, BORDERS, loadCustomPresets, saveCustomPreset, deleteCustomPreset, applyLook, presetName } from './presets.js';
 import { analyzeStill, segmentPerson } from './vision.js';
@@ -12,9 +12,13 @@ import { MaskOverlay, newMask } from './masks.js';
 import { putMask, kvGet, kvSet, addPhoto, savePhoto, getOriginal, getMask, pack } from './db.js';
 import { selectSubject, selectSky } from './aimask.js';
 import { autoLook } from './enhance.js';
+import { dlog, dset } from './diag.js';
 import { FULL as FULL_CROP, geoKeyOf, sameCrop, isFull, smartValid, pickFrame } from './frames.js';
 
 const FULL = Object.freeze({ x: 0, y: 0, w: 1, h: 1 });
+// Stand-in when WebGL can't be created at all: the editor keeps working on the Canvas 2D preview.
+const NO_GPU = { W: 1, H: 1, maxTex: 4096, canvas: makeCanvas(1, 1), gl: { isContextLost: () => false }, setImage() {}, setSeg() {}, async setLut() {}, releaseImage() {}, render() { return this.canvas; } };
+const meanRGB = d => { let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2]; return Math.round(s / (d.length * 0.75)); };
 const RATIOS = [['free', 'Free', null], ['orig', 'Original', 'orig'], ['1:1', '1:1', 1], ['4:5', '4:5', 4 / 5], ['3:4', '3:4', 3 / 4], ['9:16', '9:16', 9 / 16], ['16:9', '16:9', 16 / 9]];
 const TABS = [['presets', 'Filters'], ['light', 'Light'], ['color', 'Color'], ['grade', 'Grading'], ['masks', 'Masks'], ['detail', 'Detail'], ['effects', 'Effects'], ['portrait', 'Portrait'], ['crop', 'Crop'], ['border', 'Border']];
 const SECTION_NAME = Object.fromEntries(TABS);
@@ -58,24 +62,24 @@ export class Editor {
   }
 
   async open(rec, original) {
-    if (!this.renderer) this.renderer = new Renderer();
     this.rec = rec;
     this.e = normalizeEdits(rec.edits);
     this.smart = rec.smart ? structuredClone(rec.smart) : null;
     this.hist = [{ s: JSON.stringify(this.e), label: 'Opened' }]; this.hi = 0;
     const [W0, H0] = dimsOf(original);
     this.src = original; this.fullW = W0; this.fullH = H0;
-    this.renderer.setImage(original, W0, H0);
-    this.W = this.renderer.W; this.H = this.renderer.H;
-    // small proxy for thumbnails, histogram and auto-enhance
+    this.firstDraw = true;
+    dlog('editor', `open ${W0}×${H0} (${original.constructor.name})`);
+    // small proxy for thumbnails, histogram, auto-enhance and the GPU self-check
     const s = Math.min(1, 512 / Math.max(W0, H0));
     this.small = makeCanvas(W0 * s, H0 * s);
     this.small.getContext('2d', { willReadFrequently: true }).drawImage(original, 0, 0, this.small.width, this.small.height);
     this.lumHist = lumaHistogram(this.small);
     this.seg = null; this.segState = 'none';
-    const mask = await loadMask(rec.id);
-    if (mask) { this.renderer.setSeg(mask); this.seg = mask; this.segState = 'ready'; } else this.renderer.setSeg(null);
-    await this.renderer.setLut(this.e.preset).catch(() => {});
+    this.seg = await loadMask(rec.id);
+    if (this.seg) this.segState = 'ready';
+    this.gpuTries = 0;
+    await this._gpu();
     this.custom = await loadCustomPresets().catch(() => []);
     this.ratio = 'free'; this.maskIdx = this.e.masks.length ? 0 : -1;
     this.thumbs = new Map();
@@ -90,6 +94,97 @@ export class Editor {
     this.thumbs = new Map();
     this.src?.close?.(); this.src = null;
     this.renderer?.releaseImage(); this.overlay.hide();
+  }
+
+  // ---------- GPU preview, with recovery ----------
+  // The preview only needs screen resolution (saving renders from the original
+  // separately): a full 12 MP texture took ~65 MB of a phone's GPU memory.
+  _previewCap(maxTex) {
+    const need = Math.round(Math.max(screen.width, screen.height) * Math.min(devicePixelRatio || 1, 3) * 1.25);
+    return Math.min(maxTex, 4096, Math.max(2048, need));
+  }
+  _newRenderer() {
+    try { this.renderer = new Renderer(); } catch (e) { this.renderer = NO_GPU; throw e; }
+    const c = this.renderer.canvas;
+    c.addEventListener('webglcontextlost', ev => {
+      ev.preventDefault();
+      if (this.renderer?.canvas !== c || !this.root.classList.contains('active')) return; // rebuilt on next open
+      dlog('editor', 'GPU context lost — rebuilding the preview');
+      this._gpu().then(() => this.draw());
+    });
+  }
+  // (Re)builds the WebGL preview and checks it really shows the photo. A lost
+  // context, a failed upload or a black result gets one retry with a smaller
+  // texture; after that the preview falls back to plain Canvas 2D.
+  async _gpu(cap) {
+    const W0 = this.fullW, H0 = this.fullH;
+    try {
+      if (!this.renderer || this.renderer === NO_GPU || this.renderer.gl.isContextLost()) this._newRenderer();
+      const r = this.renderer;
+      const k = Math.min(1, (cap || this._previewCap(r.maxTex)) / Math.max(W0, H0));
+      let src = this.src;
+      if (k < 1) {
+        src = makeCanvas(W0 * k, H0 * k);
+        const g = src.getContext('2d'); g.imageSmoothingQuality = 'high';
+        g.drawImage(this.src, 0, 0, src.width, src.height);
+      }
+      r.setImage(src, ...dimsOf(src));
+      if (src !== this.src) freeCanvas(src);
+      r.setSeg(this.seg || null);
+      r.lutName = null;
+      await r.setLut(this.e.preset).catch(() => {});
+      this.W = r.W; this.H = r.H; this.mode2d = false;
+      const check = this._gpuCheck();
+      dset('editor', `GPU preview ${r.W}×${r.H} of ${W0}×${H0} · ${check}`);
+      if (check !== 'ok') throw new Error(`GPU preview ${check}`);
+    } catch (e) {
+      dlog('editor', 'GPU preview problem', e);
+      if (++this.gpuTries < 2) {
+        this.renderer?.gl?.getExtension?.('WEBGL_lose_context')?.loseContext();
+        this.renderer = null;
+        return this._gpu(2048);
+      }
+      this.mode2d = true; this.W = W0; this.H = H0;
+      dset('editor', `Canvas 2D preview (${e.message})`);
+      toast('Simple preview on this phone — your edits still save in full quality', 3000);
+    }
+  }
+  // Renders a tiny unedited frame and compares it with the 2D proxy of the same photo.
+  _gpuCheck() {
+    const r = this.renderer, gl = r.gl;
+    r.render(this.e, 16, 12, { neutral: true, crop: FULL });
+    const px = new Uint8Array(16 * 12 * 4);
+    gl.readPixels(0, 0, 16, 12, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    const t = makeCanvas(16, 12), g = t.getContext('2d', { willReadFrequently: true });
+    g.drawImage(this.small, 0, 0, 16, 12);
+    const gpu = meanRGB(px), photo = meanRGB(g.getImageData(0, 0, 16, 12).data);
+    freeCanvas(t);
+    const err = gl.getError();
+    dlog('editor', `GPU check: preview brightness ${gpu} vs photo ${photo}, GL error ${err}`);
+    if (gl.isContextLost()) return 'context lost';
+    if (err === gl.OUT_OF_MEMORY) return 'out of GPU memory';
+    if (photo > 12 && gpu < 3) return 'black';
+    return 'ok';
+  }
+  // Canvas 2D fallback: same geometry as the GPU (inverse of geoAffine), with
+  // exposure, contrast and saturation applied per pixel (Safari's ctx.filter
+  // exists but does nothing) so the main sliders still update live.
+  _draw2d(e, ow, oh, crop) {
+    const c = makeCanvas(ow, oh), g = c.getContext('2d', { willReadFrequently: true }), W = this.fullW, H = this.fullH;
+    const [a, b, cc, d, ee, f] = geoAffine(e.geo, W, H, crop), det = a * d - b * cc;
+    g.setTransform(ow * d / (W * det), -oh * b / (W * det), -ow * cc / (H * det), oh * a / (H * det), -ow * (d * ee - cc * f) / det, -oh * (a * f - b * ee) / det);
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(this.src, 0, 0, W, H);
+    if (this.comparing || !(e.exposure || e.contrast || e.saturation)) return c;
+    const img = g.getImageData(0, 0, ow, oh), px = img.data, gain = Math.pow(2, e.exposure / 50), con = 1 + e.contrast / 100, sat = 1 + e.saturation / 100;
+    const lut = new Uint8ClampedArray(256);
+    for (let i = 0; i < 256; i++) lut[i] = ((i / 255) * gain - 0.5) * con * 255 + 127.5;
+    for (let i = 0; i < px.length; i += 4) {
+      const r = lut[px[i]], gg = lut[px[i + 1]], bb = lut[px[i + 2]], l = 0.2126 * r + 0.7152 * gg + 0.0722 * bb;
+      px[i] = l + (r - l) * sat; px[i + 1] = l + (gg - l) * sat; px[i + 2] = l + (bb - l) * sat;
+    }
+    g.putImageData(img, 0, 0);
+    return c;
   }
 
   // ---------- history ----------
@@ -188,18 +283,25 @@ export class Editor {
     const stage = $('#ed-stage');
     const availW = stage.clientWidth - 24, availH = stage.clientHeight - 24;
     if (availW < 10 || availH < 10) return;
-    // low-end phones preview at 2× (exports are always full resolution)
-    const dpr = Math.min(devicePixelRatio || 1, (navigator.hardwareConcurrency || 8) <= 4 ? 2 : 3);
-    const fit = Math.min((availW * dpr) / iw, (availH * dpr) / ih, 1);
+    // full screen sharpness (the old "low-end" 2× cap used the core count, which
+    // iPhones under-report, so every 3× screen got a soft preview); ≤ 6 MP for memory
+    const dpr = Math.min(devicePixelRatio || 1, 3);
+    const fit = Math.min((availW * dpr) / iw, (availH * dpr) / ih, 1, Math.sqrt(6e6 / (iw * ih)));
     const ow = Math.max(1, Math.round(iw * fit)), oh = Math.max(1, Math.round(ih * fit));
     const showMask = tab === 'masks' && this.showMask ? this.maskIdx : -1;
-    let out = this.renderer.render(e, ow, oh, { neutral: this.comparing, crop, seed: seedFor(this.rec.id), showMask });
+    let out = this.mode2d ? this._draw2d(e, ow, oh, crop) : this.renderer.render(e, ow, oh, { neutral: this.comparing, crop, seed: seedFor(this.rec.id), showMask });
     if (!cropMode && tab !== 'masks' && e.border !== 'none') out = compose(out, e, this.rec, outputSize(e.geo, this.fullW, this.fullH));
     if (this.canvas.width !== out.width || this.canvas.height !== out.height) { this.canvas.width = out.width; this.canvas.height = out.height; }
     const k = Math.min(availW / out.width, availH / out.height);
     this.canvas.style.width = `${out.width * k}px`;
     this.canvas.style.height = `${out.height * k}px`;
     this.ctx.drawImage(out, 0, 0);
+    if (this.firstDraw) {
+      this.firstDraw = false;
+      const p = this.ctx.getImageData(out.width >> 1, out.height >> 1, 1, 1).data;
+      const info = `${ow}×${oh} from ${this.W}×${this.H}${this.mode2d ? ' (2D)' : ''}, centre rgb ${p[0]},${p[1]},${p[2]}`;
+      dlog('editor', 'first preview ' + info);
+    }
     if (out !== this.renderer.canvas) freeCanvas(out);
     if (cropMode) this._placeCrop();
     if (tab === 'masks') this.overlay.place(); else this.overlay.hide();

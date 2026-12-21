@@ -60,6 +60,26 @@ export async function decodeImage(blob, maxPixels = MAX_PIXELS) {
 }
 export const dimsOf = img => [img.naturalWidth || img.width, img.naturalHeight || img.height];
 
+// For editing: a fully decoded ImageBitmap. An <img> decoded from a blob URL
+// can be dropped by iOS under memory pressure and then draws as nothing (a
+// black preview); a bitmap stays decoded until we close it. EXIF orientation
+// is applied; if this browser can't, the <img> path (which honours it) is used.
+export async function decodeBitmap(blob, maxPixels = MAX_PIXELS) {
+  const dims = await imageDims(blob).catch(() => null);
+  if (dims && 'createImageBitmap' in window) {
+    const s = Math.min(1, Math.sqrt(maxPixels / (dims.w * dims.h)));
+    try {
+      const opts = { imageOrientation: 'from-image' };
+      if (s < 1) Object.assign(opts, { resizeWidth: Math.round(dims.w * s), resizeHeight: Math.round(dims.h * s), resizeQuality: 'high' });
+      const bmp = await createImageBitmap(blob, opts);
+      // orientation applied? (sides match the header's orientation-corrected aspect)
+      if ((bmp.width >= bmp.height) === (dims.w >= dims.h) && bmp.width * bmp.height <= maxPixels * 1.05) return bmp;
+      bmp.close();
+    } catch { /* fall through */ }
+  }
+  return decodeImage(blob, maxPixels);
+}
+
 // Reads pixel size (orientation-corrected) from JPEG/PNG headers without decoding.
 async function imageDims(blob) {
   const b = new DataView(await blob.slice(0, 256 * 1024).arrayBuffer());

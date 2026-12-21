@@ -2,8 +2,8 @@
 // export options, backup/restore, crop suggestions and the burst best-shot picker.
 import { $, $$, clamp, icon, toast, hideToast, uid, esc, fmtDate, fmtBytes, decodeImage, makeCanvas, freeCanvas, openSheet, confirmSheet, askText, shareFiles, store } from './util.js';
 import { listPhotos, savePhoto, getOriginal, getPreview, deletePhotos, pack, unpack, kvGet, kvSet, addPhoto } from './db.js';
-import { makeDerived, exportFile, renderPhoto, EXPORT_SIZES } from './render.js';
-import { normalizeEdits, freshEdits, withShared, geoInfo } from './gl.js';
+import { makeDerived, exportFile, renderPhoto, EXPORT_SIZES, previewSide } from './render.js';
+import { normalizeEdits, freshEdits, withShared, geoInfo, isNeutral } from './gl.js';
 import { PRESETS, loadCustomPresets, applyLook } from './presets.js';
 import { analyzeStill, scoreBurst } from './vision.js';
 import { aesthetic } from './aesthetic.js';
@@ -465,6 +465,31 @@ async function openViewer(i) {
   $('#vw-img').src = vUrl;
   syncViewer();
   if (app.screen() !== 'viewer') app.show('viewer');
+  sharpen(rec);
+}
+// The stored preview shows at once; then something sharp enough for this screen
+// replaces it: the original itself when the photo has no edits, or a fresh
+// screen-size render for older photos whose preview was made at 1600 px.
+async function sharpen(rec) {
+  try {
+    let blob;
+    if (isNeutral(rec.edits)) blob = await getOriginal(rec.id);
+    else {
+      const img = $('#vw-img');
+      await img.decode().catch(() => {});
+      if (Math.max(img.naturalWidth, img.naturalHeight) >= previewSide() * 0.9 || cur()?.id !== rec.id) return;
+      await regenerate(rec);
+      blob = await getPreview(rec.id);
+    }
+    if (!blob || cur()?.id !== rec.id || previewing) return;
+    const url = URL.createObjectURL(blob), probe = new Image();
+    probe.src = url;
+    await probe.decode();
+    if (cur()?.id !== rec.id || previewing) { URL.revokeObjectURL(url); return; }
+    if (vUrl) URL.revokeObjectURL(vUrl);
+    vUrl = url;
+    $('#vw-img').src = url;
+  } catch { /* the stored preview stays */ }
 }
 function syncViewer() {
   const rec = cur();

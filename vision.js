@@ -1,21 +1,23 @@
 // Main-thread client for the vision worker. Everything is lazy: the worker
 // (and its ~25 MB of models/wasm) only spins up when a feature needs it.
+import { dlog, dset } from './diag.js';
 let worker = null, seq = 0, status = 'idle';
 const pending = new Map(), listeners = new Set();
 
 export const visionStatus = () => status;
 export const onVisionStatus = fn => { listeners.add(fn); return () => listeners.delete(fn); };
-const setStatus = s => { status = s; listeners.forEach(f => f(s)); };
+const setStatus = (s, why) => { status = s; dset('ai', why ? `${s} (${why})` : s); dlog('ai', `status ${s}`, why); listeners.forEach(f => f(s)); };
 
 function ensure() {
   if (worker) return worker;
   try {
     worker = new Worker(new URL('./vision-worker.js', import.meta.url), { type: 'module' });
-  } catch {
-    setStatus('failed');
+  } catch (e) {
+    setStatus('failed', 'worker could not start: ' + e.message);
     throw new Error('Web Workers unavailable');
   }
   worker.onmessage = ({ data }) => {
+    if (data.log) { dlog('ai', data.log); if (data.models) dset('aiModels', data.models); return; }
     const p = pending.get(data.id);
     if (!p) return;
     pending.delete(data.id);
@@ -23,7 +25,7 @@ function ensure() {
   };
   worker.onerror = e => {
     e.preventDefault?.();
-    setStatus('failed');
+    setStatus('failed', 'worker crashed: ' + (e.message || 'no message'));
     for (const p of pending.values()) p.reject(new Error('Vision worker crashed'));
     pending.clear();
     worker = null;
@@ -31,22 +33,41 @@ function ensure() {
   return worker;
 }
 
-export function call(type, data = {}, transfer = []) {
+// Every call has a deadline: iOS can kill a worker (memory) or stall its GPU
+// without any error event, and a promise that never settles froze the camera.
+const LIMIT = { init: 60000, frame: 5000 };
+export function call(type, data = {}, transfer = [], timeout = LIMIT[type] || 30000) {
   return new Promise((resolve, reject) => {
     let w;
     try { w = ensure(); } catch (e) { reject(e); return; }
     const id = ++seq;
-    pending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      if (!pending.delete(id)) return;
+      dlog('ai', `${type} timed out after ${timeout / 1000} s`);
+      reject(new Error(`${type} timed out`));
+    }, timeout);
+    pending.set(id, { resolve: v => { clearTimeout(timer); resolve(v); }, reject: e => { clearTimeout(timer); reject(e); } });
     w.postMessage({ id, type, ...data }, transfer);
   });
 }
 
-let initP = null;
+// Loading is retried once (e.g. after the app was backgrounded); after a
+// second failure the camera stays in basic mode until the next launch.
+let initP = null, failures = 0;
 export function initVision() {
   if (initP) return initP;
+  if (failures >= 2) return Promise.resolve(false);
   setStatus('loading');
-  initP = call('init').then(() => { setStatus('ready'); return true; }, () => { setStatus('failed'); initP = null; return false; });
+  const t0 = performance.now();
+  initP = call('init').then(r => { setStatus('ready', `${Math.round(performance.now() - t0)} ms`); dlog('ai', 'models', r); return true; },
+    e => { failures++; worker?.terminate(); worker = null; setStatus('failed', e.message); initP = null; return false; });
   return initP;
+}
+// Frames keep failing although the models loaded: give up on the AI for now.
+export function visionBroken(why) {
+  failures++;
+  stopVision();
+  setStatus('failed', why);
 }
 
 // Frees the worker (models + GPU contexts) — used under memory pressure.
