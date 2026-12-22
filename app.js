@@ -138,7 +138,14 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 }
 // First open: full-screen check that the offline download finished ("Ready offline ✓"),
 // with the Add to Home Screen steps when opened in a browser tab.
-if (!isStandalone()) import('./first-launch.js').then(m => m.firstLaunch()).catch(() => {});
+// Opened from a link for the first time: the camera (and its permission question)
+// waits until the person has gone past the install screen.
+let intro = false;
+const introDone = isStandalone() ? Promise.resolve() : (async () => {
+  try { const m = await import('./first-launch.js'); if (m.firstVisit()) { intro = !params.get('demo'); await m.firstLaunch(); } }
+  catch { /* never in the way */ }
+  intro = false;
+})();
 let offline = { complete: false, version: '' }, pendingReload = false;
 function onOfflineStatus(d) {
   offline = d;
@@ -316,7 +323,7 @@ const camLive = () => { const t = cam.track; return camRunning && t?.readyState 
 // Back in the app (visibilitychange and pageshow can both fire): one fresh stream.
 // start() stops the old tracks, then resolution, zoom, focus, exposure and white balance are set again.
 function resumeCamera() {
-  if (screen !== 'camera' || document.hidden || camStarting || camLive()) return;
+  if (intro || screen !== 'camera' || document.hidden || camStarting || camLive()) return;
   heals = 0; stalls = 0;
   startCamera();
 }
@@ -1957,7 +1964,7 @@ function openSettings() {
     });
     if (!isStandalone()) {
       $('[data-inst]', s).hidden = false;
-      $('[data-inst-btn]', s).onclick = () => import('./install.js').then(m => m.showInstall({ force: true }));
+      $('[data-inst-btn]', s).onclick = () => { close(); import('./first-launch.js').then(m => m.firstLaunch({ force: true })); };
     }
     $('[data-res]', s).textContent = video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : 'camera off';
     $('[data-ver]', s).textContent = offline.version ? `${offline.version.replace('lens-', '')}${offline.complete ? ' · works offline ✓' : ' · still downloading for offline use'}` : 'Not installed for offline use yet';
@@ -1991,7 +1998,7 @@ $('#hist').hidden = !S.hist;
 $('#ev-range').value = S.ev;
 layout();
 refreshThumb();
-startCamera();
+if (params.get('demo')) startCamera(); else introDone.then(() => { if (screen === 'camera' && !camRunning) startCamera(); });
 requestAnimationFrame(tick);
 // Status of the AI, shown in the hint pill (the box itself works either way).
 onVisionStatus(st => {

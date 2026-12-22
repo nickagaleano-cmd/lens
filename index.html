@@ -31,6 +31,8 @@
 <link rel="modulepreload" href="util.js">
 <link rel="modulepreload" href="camera.js">
 <script>
+// Android's own install prompt can arrive before the app code: keep it for the Install button.
+addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); window.__lensInstall = e; dispatchEvent(new Event('lens:caninstall')); });
 // Safety net, independent of the app code: if Lens can't start, go straight to
 // the page that shows and saves every stored photo.
 (function () {

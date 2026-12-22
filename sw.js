@@ -3,14 +3,14 @@
 // the first visit. VERSION is a content hash, so any change installs a clean
 // new cache and the old one is deleted. Built by tools/build-pages.mjs
 // <precache>
-const VERSION = 'lens-93af67d7ac';
+const VERSION = 'lens-55ccef4f17';
 const PRECACHE = [
-  ['./', 14436, '75e512ea86de6d06'],
+  ['./', 14682, 'a757d24397e1c964'],
   ['abrilfatface.woff2', 13128, '804040b2e060e7ed'],
   ['aesthetic-worker.js', 2028, '30f56a9c5b2e013d'],
   ['aesthetic.js', 1861, '6a6576f39d123904'],
   ['aimask.js', 4295, '3ef96f8e12e4a733'],
-  ['app.js', 110795, '211d9020aadce1c7'],
+  ['app.js', 111262, '6cd3a02ce4b80cd2'],
   ['archivoblack.woff2', 9792, '4eca2abdbbc1998c'],
   ['autopilot.js', 12232, '0c30d3314f8278e7'],
   ['backup.js', 7976, 'ece82835f6e9ff02'],
@@ -31,7 +31,7 @@ const PRECACHE = [
   ['exif.js', 5610, 'eb1c3ec9fd0876e4'],
   ['face_landmarker.task', 3758596, '64184e229b263107'],
   ['favicon-32.png', 387, '7414a6cbfbb21933'],
-  ['first-launch.js', 6220, '861cfbb6f5a73042'],
+  ['first-launch.js', 7453, '937cf079e95cc67b'],
   ['fonts.js', 2071, '6617a89accac2943'],
   ['frames.js', 3475, 'a889a6a8065168d2'],
   ['framing.js', 6542, 'a862b98371ccc149'],
@@ -39,8 +39,7 @@ const PRECACHE = [
   ['icon-180.png', 2241, 'ba97fe5db851a4ac'],
   ['icon-192.png', 2506, '4f7450841e7a54f7'],
   ['icon-512.png', 9313, 'a2144aa9cca0441a'],
-  ['index.html', 14436, '75e512ea86de6d06'],
-  ['install.js', 3834, '1bd1ec6ede426460'],
+  ['index.html', 14682, 'a757d24397e1c964'],
   ['level.js', 6247, '924c642962681607'],
   ['library.js', 45920, '4d51dfc0691581f4'],
   ['lobster.woff2', 17068, '91f29167fda1cb92'],
@@ -93,7 +92,7 @@ const PRECACHE = [
   ['splash-750x1334.png', 9042, '15537b83d09b21d5'],
   ['splash-828x1792.png', 11863, '1e52058eb830d13e'],
   ['stickers.js', 14701, 'ff905c785b039534'],
-  ['style.css', 66062, '4f0529c4bbdf72de'],
+  ['style.css', 64099, '27b02197c055bd2f'],
   ['styles.js', 19397, 'd9e5d0a10fbfc3cb'],
   ['tf-backend-cpu.min.js', 132422, '4f232e90455e04cc'],
   ['tf-core.min.js', 294062, '0924438788ff7da5'],
