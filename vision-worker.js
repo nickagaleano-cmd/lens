@@ -131,6 +131,35 @@ const H = {
     return { crop: { x: c.x / A, y: c.y, w: c.w / A, h: c.h }, score: best.score, currentScore: view.score, kind: s.kind, resolved: s.mode, horizon, box };
   },
 
+  // Auto Edit styles: who/what is in the photo (faces, eyes, subject), the
+  // horizon, and the best 4:5, 9:16 and 2.39:1 crops — all in 0–1 image coords.
+  async style({ bmp }) {
+    await ensureCore();
+    const W = bmp.width, Hh = bmp.height;
+    for (const t of [pose, objects, faceDet]) if (t) await runMode(t, 'IMAGE');
+    let g = grid(bmp, 320), src = bmp;
+    const luma = meanLuma(g);
+    if (luma < 70) { src = lift(bmp, Math.min(6, 110 / Math.max(luma, 6))); g = grid(liftCanvas, 320); }
+    const det = detect(src, W, Hh, false, true);
+    const scene = buildScene(det, g, W, Hh, { x: 0, y: 0, w: W, h: Hh });
+    bmp.close();
+    const A = scene.A, nb = b => ({ x: b.x / A, y: b.y, w: b.w / A, h: b.h }), np = q => ({ x: q.x / A, y: q.y });
+    const real = scene.people.filter(p => (p.sure ?? 1) > 0.6 && (!p.pts || p.confirmed || (p.nvis >= 13 && p.box.h >= 0.8 * p.box.w)));
+    const people = real.map(p => ({
+      box: nb(p.box), head: p.headSize ? nb({ x: p.eye.x - p.headSize * 0.7, y: p.headTop, w: p.headSize * 1.4, h: p.headSize * 1.9 }) : null,
+      eyes: p.pts ? [p.pts.le, p.pts.re].filter(q => q && q.v > 0.5).map(np) : [], eyeSize: p.headSize ? p.headSize / A : null,
+    }));
+    for (const f of scene.faces) people.push({ box: nb(f.box), head: nb(f.box), eyes: f.eyes ? [np(f.eyes)] : [], eyeSize: f.box.w / A * 0.9 });
+    scene.people = real; // unsure "people" (rocks, shadows) must not steer the crop
+    const s = pickSubject('auto', scene) || (scene.horizon ? { mode: 'landscape', kind: 'landscape' } : null);
+    const crops = {};
+    if (s) for (const [k, a] of [['post', 4 / 5], ['story', 9 / 16], ['cine', 2.39]]) {
+      try { const c = bestCrop(s, scene, { cropA: a, live: false, current: null }).best.c; crops[k] = nb(c); } catch { /* no crop */ }
+    }
+    const horizon = scene.horizon && { angle: scene.horizon.angle, strength: scene.horizon.strength };
+    return { kind: s?.kind || null, resolved: s?.mode || null, people, crops, horizon, box: s?.box ? nb(s.box) : null, objects: scene.objects.map(o => o.label) };
+  },
+
   // "Find best frame": top 3 crops across aspect ratios for a still (0–1 image coords).
   async find({ bmp, aspects }) {
     await ensureCore();

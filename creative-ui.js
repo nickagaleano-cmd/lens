@@ -40,7 +40,7 @@ export const creativeMethods = {
   // ---------------------------------------------------------- layers overlay
   // Layers are drawn on their own canvas over the photo, so moving a sticker
   // never re-renders the photo underneath.
-  _layersOn() { return this.tab !== 'crop' && this.tab !== 'masks'; },
+  _layersOn() { return this.tab !== 'crop' && this.tab !== 'masks' && !this.showOriginal; },
   _placeLayers() {
     const lc = this.lc;
     lc.hidden = !this._layersOn();
@@ -61,8 +61,10 @@ export const creativeMethods = {
     drawLayers(g, W, H, this.e.layers);
     const guides = ['size', 'stickers', 'text'].includes(this.tab);
     const sz = this.e.size;
-    if (guides && sz.id === 'story' && this.safe !== 'off') {
-      const z = SAFE[this.safe];
+    // Story safe zones: on the Instagram Story size, and for the Auto Edit Story style (a 9:16 crop)
+    const storyStyle = this.tab === 'auto' && this.e.autoStyle?.id === 'story' && Math.abs(W / H - 9 / 16) < 0.03;
+    if ((guides && sz.id === 'story' && this.safe !== 'off') || storyStyle) {
+      const z = SAFE[this.safe === 'off' ? 'story' : this.safe];
       g.fillStyle = 'rgba(255,59,48,.16)';
       g.fillRect(0, 0, W, z.top * H); g.fillRect(0, H - z.bottom * H, W, z.bottom * H);
       if (z.right) g.fillRect(W - z.right * W, z.top * H, z.right * W, H - (z.top + z.bottom) * H);
@@ -71,7 +73,7 @@ export const creativeMethods = {
       g.setLineDash([]);
       g.fillStyle = 'rgba(255,255,255,.9)'; g.font = `600 ${11 * k}px -apple-system, system-ui, sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
       g.textAlign = 'right';
-      g.fillText(`Instagram covers this · ${this.safe === 'reel' ? 'Reel' : 'Story'}`, W - 10 * k, (z.top * H) * 0.72);
+      g.fillText(`Instagram covers this · ${this.safe === 'reel' && !storyStyle ? 'Reel' : 'Story'}`, W - 10 * k, (z.top * H) * 0.72);
       g.textAlign = 'center';
       g.fillText('Keep text and faces out of the red', (W - z.right * W) / 2, H - (z.bottom * H) / 2);
     }

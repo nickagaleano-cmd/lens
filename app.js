@@ -18,7 +18,7 @@ const RATIOS = { '3:4': 3 / 4, '1:1': 1, '4:5': 4 / 5, '9:16': 9 / 16, '16:9': 1
 const RATIO_KEYS = Object.keys(RATIOS);
 const GRIDS = ['off', 'thirds', 'golden', 'center'];
 const TIMERS = [0, 3, 10];
-const DEFAULTS = { view: 'photo', autoShoot: true, autoKeepAll: false, autoDebug: false, flash: 'off', tray: false, ratioPrev: '3:4', mode: 'auto', ratio: '3:4', grid: 'thirds', timer: 0, burst: false, autoCap: false, level: true, sound: true, hist: false, zebra: false, facing: 'environment', zoom: 1, ev: 0, guide: true, bias: {} };
+const DEFAULTS = { view: 'photo', autoShoot: true, autoKeepAll: false, autoDebug: false, flash: 'off', tray: false, ratioPrev: '3:4', mode: 'auto', ratio: '3:4', grid: 'thirds', timer: 0, burst: false, autoCap: false, level: true, sound: true, maxRes: true, processing: 'natural', hist: false, zebra: false, facing: 'environment', zoom: 1, ev: 0, guide: true, bias: {} };
 const S = Object.fromEntries(Object.entries(DEFAULTS).map(([k, v]) => [k, store.get(k, v)]));
 // The mode wheel shows four views; each picks a framing mode (and Square a ratio).
 // AUTO: the AI recognises the scene, frames and zooms, and shoots by itself.
@@ -36,6 +36,7 @@ const save = k => store.set(k, S[k]);
 
 const video = $('#video'), stage = $('#stage'), vf = $('#viewfinder'), overlay = $('#overlay'), octx = overlay.getContext('2d');
 const cam = new Camera(video);
+cam.maxRes = S.maxRes;
 cam.facing = S.facing; cam.zoom = S.zoom;
 const framer = new Framer();
 framer.bias = S.bias[S.mode] || null;
@@ -166,6 +167,7 @@ function layout() {
     vf.style.transform = '';
   }
   vf.style.boxShadow = S.ratio === '9:16' ? 'none' : '';
+  Object.assign(video.style, { left: `${F.x + F.w / 2}px`, top: `${F.y + F.h / 2}px`, width: `${F.w}px`, height: `${F.h}px` });
   const dpr = Math.min(devicePixelRatio || 1, 3);
   overlay.width = Math.round(CW * dpr); overlay.height = Math.round(CH * dpr);
   octx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -179,6 +181,7 @@ function layout() {
   $('#zoom-pills').style.top = `${zoomY}px`;
   // framing tools sit bottom-right, in easy reach of the right thumb
   Object.assign($('#frame-tools').style, { top: `${zoomY - 58}px`, right: `${CW - F.x - F.w + 10}px` });
+  Object.assign($('#res-badge').style, { top: `${zoomY + 9}px`, left: `${F.x + 10}px` });
   $('#pose-picker').style.bottom = `${ctrlH}px`;
   zebraCanvas = null;
   drawGrid();
@@ -212,31 +215,35 @@ function applyVideoTransform() {
 }
 
 // screen ↔ video pixel mapping (object-fit: cover + digital zoom + pan + mirror).
+// The <video> box is the photo frame F (not the whole screen), so the frame
+// shows — and the shutter saves — the camera's full picture at 1× (a 3:4
+// frame on a 3:4 sensor uses every pixel), like the iPhone Camera app.
 // A view state { dz, px, py } can be passed to map for a zoom other than the live one.
+const vcen = () => [F.x + F.w / 2, F.y + F.h / 2];
 function vgeom(v = { dz: cam.digital, px: cam.panX, py: cam.panY }) {
   const CW = stage.clientWidth, CH = stage.clientHeight, VW = video.videoWidth, VH = video.videoHeight;
-  const s0 = Math.max(CW / VW, CH / VH);
-  return { CW, CH, VW, VH, s0, dz: v.dz, px: v.px, py: v.py, s: s0 * v.dz, m: cam.mirrored ? -1 : 1 };
+  const s0 = Math.max(F.w / VW, F.h / VH), [cx, cy] = vcen();
+  return { CW, CH, VW, VH, s0, cx, cy, dz: v.dz, px: v.px, py: v.py, s: s0 * v.dz, m: cam.mirrored ? -1 : 1 };
 }
-function screenToVideo(X, Y, g = vgeom()) { return [g.VW / 2 + (g.m * ((X - g.CW / 2) / g.dz - g.px)) / g.s0, g.VH / 2 + ((Y - g.CH / 2) / g.dz - g.py) / g.s0]; }
-function videoToScreen(x, y, g = vgeom()) { return [g.CW / 2 + g.dz * (g.m * (x - g.VW / 2) * g.s0 + g.px), g.CH / 2 + g.dz * ((y - g.VH / 2) * g.s0 + g.py)]; }
+function screenToVideo(X, Y, g = vgeom()) { return [g.VW / 2 + (g.m * ((X - g.cx) / g.dz - g.px)) / g.s0, g.VH / 2 + ((Y - g.cy) / g.dz - g.py) / g.s0]; }
+function videoToScreen(x, y, g = vgeom()) { return [g.cx + g.dz * (g.m * (x - g.VW / 2) * g.s0 + g.px), g.cy + g.dz * ((y - g.VH / 2) * g.s0 + g.py)]; }
 // Keep a digital pan inside the camera's picture for zoom dz.
 function clampPan(dz, px, py) {
-  // the <video> box is the stage size (object-fit: cover), so only that part of the picture can be shown
-  const g = vgeom({ dz, px, py }), hx = Math.min(g.VW * g.s0, g.CW) / 2, hy = Math.min(g.VH * g.s0, g.CH) / 2;
+  // the <video> box is the frame F (object-fit: cover), so only that part of the picture can be shown
+  const g = vgeom({ dz, px, py }), hx = Math.min(g.VW * g.s0, F.w) / 2, hy = Math.min(g.VH * g.s0, F.h) / 2;
   const lo = (a, h) => a / dz - h;
   return [
-    clamp(px, lo(F.x + F.w - g.CW / 2, hx), (F.x - g.CW / 2) / dz + hx),
-    clamp(py, lo(F.y + F.h - g.CH / 2, hy), (F.y - g.CH / 2) / dz + hy),
+    clamp(px, lo(F.x + F.w - g.cx, hx), (F.x - g.cx) / dz + hx),
+    clamp(py, lo(F.y + F.h - g.cy, hy), (F.y - g.cy) / dz + hy),
   ];
 }
 // Screen = centre + Z·content + dig·pan (Z = total zoom, dig = digital part).
 const viewState = () => ({ Z: cam.zoom, dig: cam.digital, px: cam.panX, py: cam.panY });
 // Box in view units under view state a → same content under view state b.
 function remapBox(box, a, b) {
-  const CW = stage.clientWidth, CH = stage.clientHeight;
-  const toC = (X, Y) => [(X - CW / 2 - a.dig * a.px) / a.Z, (Y - CH / 2 - a.dig * a.py) / a.Z];
-  const toS = (cx, cy) => [CW / 2 + b.Z * cx + b.dig * b.px, CH / 2 + b.Z * cy + b.dig * b.py];
+  const [VCX, VCY] = vcen();
+  const toC = (X, Y) => [(X - VCX - a.dig * a.px) / a.Z, (Y - VCY - a.dig * a.py) / a.Z];
+  const toS = (cx, cy) => [VCX + b.Z * cx + b.dig * b.px, VCY + b.Z * cy + b.dig * b.py];
   const [c0x, c0y] = toC(F.x + box.x * F.h, F.y + box.y * F.h), [c1x, c1y] = toC(F.x + (box.x + box.w) * F.h, F.y + (box.y + box.h) * F.h);
   const [x0, y0] = toS(c0x, c0y), [x1, y1] = toS(c1x, c1y);
   return { x: (x0 - F.x) / F.h, y: (y0 - F.y) / F.h, w: (x1 - x0) / F.h, h: (y1 - y0) / F.h };
@@ -514,6 +521,7 @@ function syncChips() {
   $('#c-pose').innerHTML = icon('pose');
   $('#c-pose').classList.toggle('on', !!S.pose || !$('#pose-picker').hidden);
   $('#c-more').innerHTML = icon('more');
+  $('#c-pro').innerHTML = icon('pro') + '<span class="sub">PRO</span>';
   const sh = $('#shutter');
   sh.classList.toggle('burst', S.burst && S.mode !== 'night');
   sh.classList.toggle('timer', !!S.timer && !S.burst);
@@ -550,6 +558,26 @@ $('#c-pose').onclick = () => {
   if (!p.hidden) initVision();
 };
 $('#c-more').onclick = () => openSettings();
+// Pro Capture: the iPhone's own Camera app (full sensor resolution, Apple's
+// processing, real EXIF) through the file picker; the photo comes straight back
+// into Lens. Lens's camera is released first so the system camera can use it.
+function proCapture() {
+  if (camRunning) stopCamera();
+  const inp = $('#pro-in');
+  const back = () => {
+    removeEventListener('focus', back); inp.removeEventListener('cancel', back);
+    setTimeout(() => { if (screen === 'camera' && !camRunning && !document.hidden) startCamera(); }, 600);
+  };
+  addEventListener('focus', back); inp.addEventListener('cancel', back);
+  inp.click();
+}
+$('#c-pro').onclick = proCapture;
+$('#pro-in').onchange = async e => {
+  const f = e.target.files?.[0];
+  e.target.value = '';
+  if (!f) { if (screen === 'camera' && !camRunning) startCamera(); return; }
+  await withSpinner((async () => (await lib()).importPro(f))());
+};
 
 // ============================================================ pose guides
 function renderPosePicker() {
@@ -804,13 +832,13 @@ let snapBase = null, snapAnim = 0;
 function snapToFrame() {
   const t = framer.target;
   if (!t || !guideOn() || !cam.ready) return;
-  const CW = stage.clientWidth, CH = stage.clientHeight;
+  const [VCX, VCY] = vcen();
   const from = { dz: cam.digital, px: cam.panX, py: cam.panY };
   const B = { x: F.x + t.x * F.h, y: F.y + t.y * F.h, w: t.w * F.h, h: t.h * F.h };
   const want = (from.dz * F.h) / B.h;
   const dz1 = clamp(want, 1, 6);
-  const dcx = (B.x + B.w / 2 - CW / 2) / from.dz - from.px, dcy = (B.y + B.h / 2 - CH / 2) / from.dz - from.py;
-  const [px1, py1] = clampPan(dz1, (F.x + F.w / 2 - CW / 2) / dz1 - dcx, (F.y + F.h / 2 - CH / 2) / dz1 - dcy);
+  const dcx = (B.x + B.w / 2 - VCX) / from.dz - from.px, dcy = (B.y + B.h / 2 - VCY) / from.dz - from.py;
+  const [px1, py1] = clampPan(dz1, (F.x + F.w / 2 - VCX) / dz1 - dcx, (F.y + F.h / 2 - VCY) / dz1 - dcy);
   if (!snapBase) snapBase = from;
   animateView(from, { dz: dz1, px: px1, py: py1 });
   if (want < 0.98) toast('Step back a little — that frame is wider than the camera sees', 2400);
@@ -947,6 +975,23 @@ function tick(now) {
   updatePoseMatch();
   if (isAuto()) { try { autoTick(now); } catch (e) { autoFault(e); } } else autoCapture(now);
   syncFrameTools();
+  if (now - resAt > 400) paintRes(now);
+}
+
+// The real size of the photo the shutter will save right now: the stream's
+// pixels inside the frame (a digital zoom crop lowers it, honestly).
+let resAt = 0, resKey = '';
+function paintRes(now) {
+  resAt = now;
+  const b = $('#res-badge'), r = captureRect();
+  const mp = (r.w * r.h) / 1e6, key = `${Math.round(r.w)}x${Math.round(r.h)}`;
+  if (key === resKey && !b.hidden) return;
+  resKey = key;
+  if (!(mp > 0.05)) { b.hidden = true; return; }
+  b.textContent = `${mp >= 9.5 ? Math.round(mp) : mp.toFixed(1).replace(/\.0$/, '')} MP`;
+  b.title = `${Math.round(r.w)} × ${Math.round(r.h)} px`;
+  b.classList.toggle('low', mp < 2);
+  b.hidden = false;
 }
 
 async function sendFrame(now) {
@@ -1230,8 +1275,8 @@ function autoFault(e) {
 // viewfinder shows exactly box t (view units). Hardware zoom is used as far as
 // it keeps the box in the picture; the rest is a crop of the full-res stream.
 function viewForBox(t) {
-  const CW = stage.clientWidth, CH = stage.clientHeight, a = viewState();
-  const toC = (X, Y) => [(X - CW / 2 - a.dig * a.px) / a.Z, (Y - CH / 2 - a.dig * a.py) / a.Z];
+  const [VCX, VCY] = vcen(), a = viewState();
+  const toC = (X, Y) => [(X - VCX - a.dig * a.px) / a.Z, (Y - VCY - a.dig * a.py) / a.Z];
   const [c0x, c0y] = toC(F.x + t.x * F.h, F.y + t.y * F.h), [c1x, c1y] = toC(F.x + (t.x + t.w) * F.h, F.y + (t.y + t.h) * F.h);
   const ccx = (c0x + c1x) / 2, ccy = (c0y + c1y) / 2, ch = Math.abs(c1y - c0y);
   const base = cam.lens === 'ultra' ? 0.5 : 1;
@@ -1242,7 +1287,7 @@ function viewForBox(t) {
   let Z = F.h / ch, limit = null;
   if (Z < base * 0.995) { Z = base; limit = 'Step back to fit it in'; }
   if (Z > base * hwMax * digMax) { Z = base * hwMax * digMax; limit = 'Step closer'; }
-  const fx = F.x + F.w / 2 - CW / 2, fy = F.y + F.h / 2 - CH / 2;
+  const fx = F.x + F.w / 2 - VCX, fy = F.y + F.h / 2 - VCY;
   const panFor = (dig) => [(fx - Z * ccx) / dig, (fy - Z * ccy) / dig];
   let pick = null;
   // most hardware zoom first; step down until the box fits inside the zoomed picture
@@ -1283,6 +1328,20 @@ function animateAutoView(to, done) {
   };
   snapAnim = requestAnimationFrame(step);
 }
+// Once AUTO has arrived at a composition it holds it: every zoom changes what
+// the scorer sees, so it would otherwise keep asking for a slightly tighter
+// frame and creep in. Released when the phone, the subject or the scene changes.
+let settled = null; // { at, type, box }
+function holdsFrame(b) {
+  if (!settled) return false;
+  if (lastFastAt > settled.at || userZoomAt > settled.at) return !!(settled = null);
+  if (pilot.type !== settled.type) {
+    if (settled.type !== 'none' || framer.fit < 0.7) return !!(settled = null); // a new scene, or a first guess that no longer fits
+    settled.type = pilot.type;
+  }
+  if (b) { settled.box ||= { ...b }; if (iou(b, settled.box) < 0.6) return !!(settled = null); }
+  return true;
+}
 function autoZoomTo(t) {
   const v = viewForBox(t);
   const now = autoZoomAt = performance.now();
@@ -1293,12 +1352,13 @@ function autoZoomTo(t) {
   if (now - stepBackAt < 2500 && v.limit !== 'Step back to fit it in' && v.hw * v.dig > cur.hw * cur.dig * 1.03) return;
   pilot.zoomLimit = v.limit;
   if (Math.abs(Math.log((v.hw * v.dig) / (cur.hw * cur.dig))) < 0.03 && Math.abs(v.px - cam.panX) + Math.abs(v.py - cam.panY) < 3) { autoView ||= viewState(); return; }
-  animateAutoView(v);
+  settled = null;
+  animateAutoView(v, () => { settled = v.limit ? null : { at: performance.now(), type: pilot.type, box: null }; });
 }
 function autoZoomOut(instant = false) {
   const to = { hw: 1, dig: 1, px: 0, py: 0 };
-  if (instant) { cam.setView(1, 1); cam.panX = cam.panY = 0; framer.reset(); applyVideoTransform(); renderZoomPills(); autoView = null; return; }
-  autoZoomAt = performance.now();
+  if (instant) { cam.setView(1, 1); cam.panX = cam.panY = 0; framer.reset(); applyVideoTransform(); renderZoomPills(); autoView = null; settled = null; return; }
+  autoZoomAt = performance.now(); settled = null;
   animateAutoView(to, () => { autoView = null; });
 }
 
@@ -1313,7 +1373,8 @@ function autoTick(now) {
   const steadyMs = now - lastMoveAt;
   // 1) zoom to the composition the pilot settled on
   const zoomFree = !snapAnim && !autoBusy && now - userZoomAt > 4000 && now - autoZoomAt > 700;
-  if (zoomFree && t && !framer.aligned && now - targetMovedAt > 200 && steadyMs > 250) { // as soon as there's a subject
+  const holding = !snapAnim && now >= zoomSettle && holdsFrame(result?.box);
+  if (zoomFree && !holding && t && !framer.aligned && now - targetMovedAt > 200 && steadyMs > 250) { // as soon as there's a subject
     if (pilot.type === 'landscape' && cam.ultraId && cam.zoom > 0.6 && !autoView) setUltraWide();
     else autoZoomTo(t);
   }
@@ -1346,7 +1407,7 @@ function autoTick(now) {
   const atLimit = closeOK || !!autoView && ( (pilot.zoomLimit === 'Step closer' && (fits || scenery)) || (scenery && !!pilot.zoomLimit));
   const zooming = !!snapAnim || now < zoomSettle;
   const d = pilot.decide({
-    now, target: !!t, fit: Math.max(framer.fit, atLimit ? 0.9 : 0), zooming, zoomLimit: atLimit ? null : pilot.zoomLimit,
+    now, target: !!t, fit: Math.max(framer.fit, atLimit || holding ? 0.9 : 0), zooming, zoomLimit: atLimit ? null : pilot.zoomLimit,
     luma: lastLuma, clipHi: result?.clipHi, steadyMs, roll, pitch, levelKnown: levelKnown && now - motionAt < 1000,
     allIn, autoShoot: S.autoShoot, busy: autoBusy || shooting || bursting, aiReady, broken: false,
   });
@@ -1449,7 +1510,7 @@ async function fireAuto() {
       edits.geo.straighten = pilot.straighten(type);
       return {
         id: uid(), created: Date.now() + i, w: canvas.width, h: canvas.height, fav: false, albums: [], edits, smart: null,
-        meta: { zoom: +cam.zoom.toFixed(2), aspect: S.ratio, facing: cam.facing, lens: cam.lens, mode: 'auto', scene: type, score: cands[i].score, burst: S.autoKeepAll, best: i === best },
+        meta: shotMeta({ mode: 'auto', scene: type, score: cands[i].score, burst: S.autoKeepAll, best: i === best }),
       };
     };
     const rec = make(frames[best], best);
@@ -1581,18 +1642,20 @@ function feedback() {
 // Flash: torch on the rear camera where the browser allows it, a white screen on the front.
 async function withFlash(run) {
   const want = S.flash === 'on' || (S.flash === 'auto' && lastLuma < 40);
-  if (!want) return run();
+  if (!want) { flashUsed = 'off'; return run(); }
   if (cam.facing === 'user') {
     const f = $('#screen-flash');
-    f.classList.add('on');
+    f.classList.add('on'); flashUsed = 'screen';
     await sleep(280);
-    try { return await run(); } finally { f.classList.remove('on'); }
+    try { return await run(); } finally { f.classList.remove('on'); flashUsed = 'off'; }
   }
   if (cam.hasTorch && (await cam.setTorch(true))) {
+    flashUsed = 'torch';
     await sleep(350);
-    try { return await run(); } finally { cam.setTorch(false); }
+    try { return await run(); } finally { cam.setTorch(false); flashUsed = 'off'; }
   }
-  return run();
+  flashUsed = 'unavailable';
+  try { return await run(); } finally { flashUsed = 'off'; }
 }
 
 // The shot shrinks from the viewfinder into the thumbnail (transform/opacity only).
@@ -1625,6 +1688,11 @@ async function shoot() {
   try { await withFlash(() => (S.mode === 'night' ? captureNightShot() : captureOne())); }
   finally { shooting = false; }
 }
+
+// What the camera really reported for this shot (track settings, flash used,
+// stream size) and how it will be processed. Shown in the photo's Info panel.
+let flashUsed = 'off';
+const shotMeta = extra => ({ view: S.view, zoom: +cam.zoom.toFixed(2), aspect: S.ratio, facing: cam.facing, lens: cam.lens, track: cam.snapshot(), flash: flashUsed, processing: S.processing, ...extra });
 
 // What to save: after a snap, the original is the wider view you framed and the
 // snap is stored as a (removable) crop — so the photo shows exactly the box, at
@@ -1661,7 +1729,7 @@ async function captureOne({ burst = false } = {}) {
   if (smart?.applied) edits.geo.crop = { ...smart.crop };
   const rec = {
     id: uid(), created: Date.now(), w: canvas.width, h: canvas.height, fav: false, albums: [], edits, smart,
-    meta: { zoom: +cam.zoom.toFixed(2), aspect: S.ratio, facing: cam.facing, lens: cam.lens, mode: S.mode, burst },
+    meta: shotMeta({ mode: S.mode, burst }),
   };
   queueSave(rec, canvas, { portrait: S.mode === 'portrait' && !burst });
   if (!burst) await sleep(60);
@@ -1685,7 +1753,7 @@ async function captureNightShot() {
     if (smart?.applied) edits.geo.crop = { ...smart.crop };
     const rec = {
       id: uid(), created: Date.now(), w: canvas.width, h: canvas.height, fav: false, albums: [], edits, smart,
-      meta: { zoom: +cam.zoom.toFixed(2), aspect: S.ratio, facing: cam.facing, lens: cam.lens, mode: 'night', night: true },
+      meta: shotMeta({ mode: 'night', night: true }),
     };
     queueSave(rec, canvas);
     toast('Night shot saved — 6 frames stacked', 1800);
@@ -1698,6 +1766,7 @@ function queueSave(rec, canvas, { portrait = false } = {}) {
   saveQueue = saveQueue.then(async () => {
     try {
       const original = await canvasToBlob(canvas, 'image/jpeg', 0.95);
+      if (rec.meta?.processing === 'enhanced') await enhanceRec(rec, canvas);
       const { makeDerived } = await renderMod();
       const { preview, thumb } = await makeDerived(rec, canvas);
       rec.thumb = await pack(thumb);
@@ -1710,6 +1779,22 @@ function queueSave(rec, canvas, { portrait = false } = {}) {
       freeCanvas(canvas);
     } finally { pending--; }
   });
+}
+
+// Settings › Processing › Enhanced: auto tone + sharpening + noise reduction,
+// computed from this photo and stored as normal (editable, removable) edits.
+// The saved original stays untouched either way.
+async function enhanceRec(rec, canvas) {
+  try {
+    const { measure, recipe } = await import('./styles.js');
+    const k = Math.min(1, 384 / Math.max(canvas.width, canvas.height)), small = makeCanvas(canvas.width * k, canvas.height * k);
+    small.getContext('2d', { willReadFrequently: true }).drawImage(canvas, 0, 0, small.width, small.height);
+    const look = recipe('natural', measure(small)).adj; // same engine as Auto Edit › Natural: tone and colour fitted to this photo
+    freeCanvas(small);
+    const add = { ...look, sharpness: 22, nr: Math.max(12, look.nr || 0) };
+    for (const [key, v] of Object.entries(add)) if (typeof v === 'number') rec.edits[key] = Math.round(clamp((rec.edits[key] || 0) + v, key === 'sharpness' || key === 'nr' ? 0 : -100, 100));
+    rec.meta.enhanced = Object.fromEntries(Object.entries(add).filter(([, v]) => typeof v === 'number' && v));
+  } catch { rec.meta.processing = 'natural'; }
 }
 
 // Portrait mode: segment the person in the background and turn on blur (adjustable later).
@@ -1788,6 +1873,11 @@ function openSettings() {
       ${row('Histogram', 'Brightness graph; red edge = clipped highlights', 'hist')}
       ${row('Zebras', 'Stripes over blown-out highlights', 'zebra')}
       ${row('Shutter sound', 'Follows the silent switch', 'sound')}
+      ${row('Max resolution', 'Asks the camera for its largest frames (more detail, more battery)', 'maxRes')}
+      <div class="row"><div>Pro Capture<small>Opens the iPhone Camera app for full-resolution photos with real camera data, then brings them into Lens</small></div><button class="btn small" data-pro>Open</button></div>
+      <h3 class="sec">Processing</h3>
+      <div class="row"><div>Photo look<small data-proc-sub></small></div><div class="seg-pick" data-proc><button data-v="natural">Natural</button><button data-v="enhanced">Enhanced</button></div></div>
+      <p class="tool-note">Every photo keeps its untouched original. Enhanced adds auto tone, sharpening and noise reduction as normal edits you can change or remove. True RAW isn’t possible in a web app on iPhone — Safari only gives web apps processed video frames.</p>
       <h3 class="sec">AUTO mode</h3>
       ${row('Auto-shoot', 'AUTO takes the photo when framing, focus and light are right', 'autoShoot')}
       ${row('Keep all burst frames', 'AUTO shoots 4 frames and keeps the best; turn on to keep all 4', 'autoKeepAll')}
@@ -1801,8 +1891,8 @@ function openSettings() {
       <div class="row"><div>Welcome tour<small>The three intro screens</small></div><button class="btn small" data-tour>Show</button></div>
       <div class="row"><div>Licenses<small>Open-source parts inside Lens</small></div><button class="btn small" data-lic>View</button></div>
       <details class="limits"><summary>What a web camera can’t do on iPhone</summary><ul>
-        <li>No RAW/ProRAW, Deep Fusion or Smart HDR: photos come from the live video stream (<b data-res>—</b>).</li>
-        <li>No manual ISO, shutter speed or focus distance; exposure is saved as an edit when Safari doesn’t expose it.</li>
+        <li>No RAW/ProRAW, Deep Fusion or Smart HDR: photos come from the live video stream (<b data-res>—</b>). Pro Capture uses the iPhone Camera app for full resolution.</li>
+        <li>No manual ISO, shutter speed or focus distance, and no lens EXIF on in-app photos; exposure is saved as an edit when Safari doesn’t expose it.</li>
         <li>Night mode stacks video frames in software, and portrait blur uses person detection, not depth.</li>
         <li>No volume-button shutter or Live Photos; save to Photos with Share › Save Image.</li>
       </ul></details>
@@ -1821,9 +1911,15 @@ function openSettings() {
       if (k === 'zebra') zebraMask = null;
       if (k === 'autoShoot') syncChips();
       if (k === 'autoDebug') dbgAt = 0;
+      if (k === 'maxRes') { cam.maxRes = v; if (camRunning) startCamera(); resKey = ''; }
       if ((k === 'hist' || k === 'zebra') && v) initVision();
     }));
     $('[data-close]', s).onclick = () => close();
+    $('[data-pro]', s).onclick = () => { close(); proCapture(); };
+    const procSub = { natural: 'Natural — no app processing, just what the camera saw', enhanced: 'Enhanced — auto tone, sharpening, noise reduction' };
+    const syncProc = () => { $$('[data-proc] button', s).forEach(b => b.classList.toggle('on', b.dataset.v === S.processing)); $('[data-proc-sub]', s).textContent = procSub[S.processing]; };
+    $('[data-proc]', s).onclick = ev => { const b = ev.target.closest('button'); if (!b) return; S.processing = b.dataset.v; save('processing'); syncProc(); };
+    syncProc();
     $('[data-tour]', s).onclick = () => { close(); import('./welcome.js').then(m => m.tour({ force: true })); };
     $('[data-backup]', s).onclick = async () => { close(); (await lib()).openLibrary(); toast('Library › ⋯ › Back up library makes a full backup file', 3500); };
     $('[data-lic]', s).onclick = () => openSheet((l, done) => {

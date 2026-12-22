@@ -1,6 +1,6 @@
 // Library + viewer: albums, date search, sort, favourites, batch edits,
 // export options, backup/restore, crop suggestions and the burst best-shot picker.
-import { $, $$, clamp, icon, toast, hideToast, uid, esc, fmtDate, fmtBytes, decodeImage, makeCanvas, freeCanvas, openSheet, confirmSheet, askText, shareFiles, store } from './util.js';
+import { $, $$, clamp, icon, toast, hideToast, uid, esc, fmtDate, fmtBytes, decodeImage, imageDims, makeCanvas, freeCanvas, openSheet, confirmSheet, askText, shareFiles, store } from './util.js';
 import { listPhotos, savePhoto, getOriginal, getPreview, deletePhotos, pack, unpack, kvGet, kvSet, addPhoto } from './db.js';
 import { makeDerived, exportFiles, renderPhoto, EXPORT_SIZES, previewSide } from './render.js';
 import { normalizeEdits, freshEdits, withShared, geoInfo, isNeutral } from './gl.js';
@@ -9,6 +9,7 @@ import { analyzeStill, scoreBurst } from './vision.js';
 import { aesthetic } from './aesthetic.js';
 import { iou } from './score.js';
 import { FULL as FULL_CROP, geoKeyOf, geoCanvas, pickFrame, smartValid, sameCrop } from './frames.js';
+import { readExif } from './exif.js';
 
 let app; // { show, openEditor, refreshThumb, screen() }
 let photos = [], albums = [], view = [];
@@ -28,7 +29,7 @@ export function initLibrary(api) {
   $('#lib-menu').innerHTML = icon('more');
   $('#lib-add').innerHTML = icon('plus');
   for (const [id, ic] of [['#lib-share', 'share'], ['#lib-album', 'album'], ['#lib-batch', 'wand'], ['#lib-fav', 'heart'], ['#lib-del', 'trash'],
-    ['#vw-share', 'share'], ['#vw-fav', 'heart'], ['#vw-album', 'album'], ['#vw-suggest-btn', 'frame'], ['#vw-del', 'trash']]) $(id).innerHTML = icon(ic);
+    ['#vw-share', 'share'], ['#vw-fav', 'heart'], ['#vw-album', 'album'], ['#vw-suggest-btn', 'frame'], ['#vw-del', 'trash'], ['#vw-info', 'info']]) $(id).innerHTML = icon(ic);
 
   $('#lib-back').onclick = () => { selecting = false; selected.clear(); app.show('camera'); };
   $('#lib-select').onclick = () => { selecting = !selecting; selected.clear(); render(); };
@@ -49,6 +50,7 @@ export function initLibrary(api) {
   $('#vw-share').onclick = () => exportSheet([cur()]);
   $('#vw-album').onclick = () => albumSheet([cur()]);
   $('#vw-edit').onclick = () => app.openEditor(cur());
+  $('#vw-info').onclick = () => openInfo(cur());
   $('#vw-suggest-btn').onclick = () => findBestFrame(cur());
   $('#vw-smart-btn').onclick = () => toggleSmart(cur());
   $('#vw-sg-apply').onclick = () => applySuggestion(cur());
@@ -286,6 +288,35 @@ async function restoreBackup(files, input) {
   toast(`Restored ${added} photo${added === 1 ? '' : 's'}${skipped ? ` · ${skipped} already here` : ''}`, 3500);
 }
 
+// One photo file → library. The file itself is stored as the original, byte for
+// byte (EXIF included); its real EXIF data is read once for the Info panel.
+async function importOne(f, meta = {}) {
+  // Huge photos (48 MP) are downscaled to ≤16 MP for previews/editing; the original file is kept whole.
+  const [img, exif, dims] = await Promise.all([decodeImage(f), readExif(f), imageDims(f).catch(() => null)]);
+  const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+  const rec = { id: uid(), created: f.lastModified || Date.now(), w, h, fav: false, albums: [], edits: freshEdits(),
+    meta: { imported: true, aspect: 'free', exif, file: { name: f.name || '', size: f.size, type: f.type || '', w: dims?.w, h: dims?.h }, ...meta } };
+  const { preview, thumb } = await makeDerived(rec, img);
+  rec.thumb = await pack(thumb);
+  await addPhoto(rec, f, preview);
+  img.close?.();
+  return rec;
+}
+
+// Pro Capture: a photo taken with the iPhone's own camera app (via the file
+// picker) comes straight into Lens, then gets framing suggestions.
+export async function importPro(file) {
+  toast('Bringing your photo into Lens…', 20000);
+  let rec;
+  try { rec = await importOne(file, { source: 'pro' }); } catch { toast('Couldn’t open that photo'); return; }
+  app.refreshThumb();
+  await openViewerFor(rec);
+  if (cur()?.id === rec.id) rec = cur(); // the viewer reloads from storage: score the record on screen, not our stale copy
+  const x = rec.meta.exif, fl = rec.meta.file;
+  toast(`Pro photo · ${(((fl?.w || rec.w) * (fl?.h || rec.h)) / 1e6).toFixed(1)} MP${x?.iso ? ` · ISO ${x.iso}` : ''} — checking the framing…`, 3500);
+  suggestFor(rec, false).then(sg => { if (cur()?.id === rec.id) { syncViewer(); if (!sg.crop && sg.straighten == null) toast('Framing looks good — tap Edit or Auto Edit to finish it', 2600); } }).catch(() => {});
+}
+
 async function importFiles(files, input) {
   input.value = '';
   if (!files.length) return;
@@ -293,14 +324,7 @@ async function importFiles(files, input) {
   let ok = 0;
   for (const f of files) {
     try {
-      // Huge photos (48 MP) are downscaled to ≤16 MP here so editing never runs out of memory.
-      const img = await decodeImage(f);
-      const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
-      const rec = { id: uid(), created: f.lastModified || Date.now(), w, h, fav: false, albums: [], edits: freshEdits(), meta: { imported: true, aspect: 'free' } };
-      const { preview, thumb } = await makeDerived(rec, img);
-      rec.thumb = await pack(thumb);
-      await addPhoto(rec, f, preview);
-      img.close?.();
+      await importOne(f);
       ok++;
       toast(`Importing ${ok} of ${files.length}…`, 60000);
     } catch { /* unsupported file */ }
@@ -409,7 +433,7 @@ async function batchSheet(recs) {
 // ============================================================ export options
 function exportSheet(recs) {
   if (!recs.length) return;
-  const opts = { format: store.get('exFormat', 'jpeg'), size: store.get('exSize', 'full') };
+  const opts = { format: store.get('exFormat', 'jpeg'), size: store.get('exSize', 'full'), version: 'edited' };
   if (opts.size === 'ig') opts.size = 'post';
   if (!EXPORT_SIZES.some(x => x.id === opts.size)) opts.size = 'full';
   // a photo edited for one Instagram size exports at that size by default
@@ -419,13 +443,17 @@ function exportSheet(recs) {
   openSheet((s, close) => {
     s.innerHTML = `<h2>Export ${recs.length > 1 ? recs.length + ' photos' : 'photo'}</h2>
       <p>Edits, frames, stickers and text are applied. Choose “Save Image” for Photos, or Instagram in the share sheet.${slides ? ` Carousel: you’ll get ${slides} slides to post together, in order.` : ''} Instagram sizes are exact (1080 px wide) so Instagram doesn’t resize them.</p>
-      <div class="opt-row wrap" data-f></div><div class="opt-row wrap" data-s></div>
+      <div class="opt-row wrap" data-v></div><div class="opt-row wrap" data-f></div><div class="opt-row wrap" data-s></div>
+      <p class="tool-note" data-vnote hidden>Original: the untouched file, exactly as captured or imported (camera data kept). Size and format don’t apply.</p>
       <div class="btns"><button class="btn primary" data-go>Export</button><button class="btn" data-x>Cancel</button></div>`;
     const group = (sel, items, key) => {
       const row = $(sel, s);
       const draw = () => { row.replaceChildren(...items.map(([id, label]) => { const b = document.createElement('button'); b.className = 'opt' + (opts[key] === id ? ' on' : ''); b.textContent = label; b.onclick = () => { opts[key] = id; draw(); }; return b; })); };
       draw();
     };
+    const syncV = () => { const orig = opts.version === 'original'; $('[data-vnote]', s).hidden = !orig; $('[data-f]', s).hidden = $('[data-s]', s).hidden = orig; };
+    group('[data-v]', [['edited', 'Edited'], ['original', 'Original']], 'version');
+    $('[data-v]', s).addEventListener('click', () => requestAnimationFrame(syncV));
     group('[data-f]', [['jpeg', 'JPEG · best quality'], ['png', 'PNG · lossless']], 'format');
     group('[data-s]', EXPORT_SIZES.map(x => [x.id, x.name]), 'size');
     $('[data-x]', s).onclick = () => close();
@@ -437,6 +465,7 @@ function exportSheet(recs) {
         const withOriginal = store.get('withOriginal', false);
         let n = 0;
         for (const r of recs) {
+          if (opts.version === 'original') { const f = await originalFile(r); if (f) files.push(f); continue; }
           toast(recs.length > 1 ? `Rendering ${++n} of ${recs.length}…` : 'Rendering…', 60000);
           files.push(...(await exportFiles(r, opts)));
           // Settings › "Save original + edited": the untouched original goes along too
@@ -449,6 +478,14 @@ function exportSheet(recs) {
       shareFiles(files);
     };
   });
+}
+
+// The untouched original file (never re-encoded).
+export async function originalFile(r) {
+  const o = await getOriginal(r.id);
+  if (!o) return null;
+  const ext = (o.type || 'image/jpeg').split('/')[1].replace('jpeg', 'jpg');
+  return new File([o], `Lens_${r.id}_original.${ext}`, { type: o.type || 'image/jpeg', lastModified: r.created });
 }
 
 // ============================================================ viewer
@@ -520,6 +557,12 @@ function syncViewer() {
   }
 }
 
+async function openInfo(rec) {
+  if (!rec) return;
+  const { showInfo } = await import('./photoinfo.js');
+  showInfo(rec);
+}
+
 // ============================================================ smart crop (non-destructive)
 async function saveSmart(rec, crop, smart, label) {
   rec.edits = normalizeEdits(rec.edits);
@@ -572,6 +615,7 @@ function bindSwipe() {
       const n = vIndex + (dx < 0 ? 1 : -1);
       if (n >= 0 && n < view.length) openViewer(n);
     } else if (dy > 90 && Math.abs(dy) > Math.abs(dx)) { render(); app.show('library'); }
+    else if (dy < -70 && Math.abs(dy) > Math.abs(dx) * 1.2) openInfo(cur()); // swipe up: photo info
   });
 }
 

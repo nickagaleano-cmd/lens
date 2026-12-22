@@ -20,6 +20,7 @@ export class Camera {
     this.maxZoom = 10;
     this.wbLocked = false;
     this.demo = null;            // DemoSource for testing without a camera
+    this.maxRes = true;          // ask for the highest resolution the camera allows
     this._zoomBusy = false; this._zoomNext = null;
   }
 
@@ -43,7 +44,7 @@ export class Camera {
       stream = await this.demo.stream();
       lens = 'wide';
     } else {
-      const video = { width: { ideal: 4032 }, height: { ideal: 3024 }, frameRate: { ideal: 30 } };
+      const video = this.maxRes ? { width: { ideal: 4032 }, height: { ideal: 3024 }, frameRate: { ideal: 30 } } : { width: { ideal: 1920 }, height: { ideal: 1440 }, frameRate: { ideal: 30 } };
       if (lens === 'ultra' && this.ultraId) video.deviceId = { exact: this.ultraId };
       else video.facingMode = { ideal: facing };
       stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
@@ -63,7 +64,33 @@ export class Camera {
       this.video.addEventListener('resize', on);
       setTimeout(res, 4000);
     });
+    if (!this.demo && this.maxRes) await this._raiseResolution();
     if (!this.demo && facing === 'environment' && this.ultraId === null) await this._findLenses();
+  }
+
+  // Max resolution: if the camera says it can stream larger frames than it
+  // gave us, ask for its maximum (same shape). Kept only if it really grew.
+  async _raiseResolution() {
+    const cw = this.caps.width?.max, ch = this.caps.height?.max, st = this.track?.getSettings?.() || {};
+    if (!cw || !ch || !st.width || cw * ch <= st.width * st.height * 1.05) return;
+    try {
+      await this.track.applyConstraints({ width: { ideal: cw }, height: { ideal: ch }, frameRate: { ideal: 30 } });
+      await new Promise(r => setTimeout(r, 350));
+    } catch { /* keeps the resolution it had */ }
+  }
+
+  // The real numbers the camera reports for the current frame (getSettings).
+  // Only values the browser actually provides are kept — nothing is invented.
+  snapshot() {
+    const st = this.track?.getSettings?.() || {}, out = {};
+    const num = (k, as = k) => { if (typeof st[k] === 'number' && Number.isFinite(st[k]) && st[k] > 0) out[as] = st[k]; };
+    num('width', 'w'); num('height', 'h'); num('frameRate', 'fps'); num('iso'); num('colorTemperature'); num('focusDistance');
+    if (typeof st.exposureTime === 'number' && st.exposureTime > 0) out.exposure = st.exposureTime / 10000; // spec unit: 100 µs → seconds
+    if (typeof st.zoom === 'number' && st.zoom > 0) out.hwZoom = st.zoom;
+    for (const k of ['whiteBalanceMode', 'exposureMode', 'focusMode', 'facingMode']) if (typeof st[k] === 'string' && st[k]) out[k] = st[k];
+    if (typeof st.torch === 'boolean') out.torch = st.torch;
+    if (this.track?.label) out.label = this.track.label;
+    return out;
   }
 
   async _findLenses() {

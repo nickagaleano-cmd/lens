@@ -81,7 +81,7 @@ export async function decodeBitmap(blob, maxPixels = MAX_PIXELS) {
 }
 
 // Reads pixel size (orientation-corrected) from JPEG/PNG headers without decoding.
-async function imageDims(blob) {
+export async function imageDims(blob) {
   const b = new DataView(await blob.slice(0, 256 * 1024).arrayBuffer());
   if (b.getUint32(0) === 0x89504e47) return { w: b.getUint32(16), h: b.getUint32(20) };
   if (b.getUint16(0) !== 0xffd8) return null;
@@ -314,6 +314,8 @@ const P = {
   burst: '<rect x="7.5" y="7.5" width="12" height="12" rx="2"/><path d="M4.5 15.5v-9a2 2 0 0 1 2-2h9"/>',
   frame: '<path d="M4 8.5V5.5a1.5 1.5 0 0 1 1.5-1.5h3M15.5 4h3A1.5 1.5 0 0 1 20 5.5v3M20 15.5v3a1.5 1.5 0 0 1-1.5 1.5h-3M8.5 20h-3A1.5 1.5 0 0 1 4 18.5v-3"/><path d="M12 8.5l1 2.5 2.5 1-2.5 1-1 2.5-1-2.5-2.5-1 2.5-1z"/>',
   pose: '<circle cx="12" cy="4.6" r="2"/><path d="M6 9.5l6-1.3 6 1.3M12 8.2v6.3M12 14.5l-3.2 6.5M12 14.5l3.2 6.5"/>',
+  info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.2"/><circle cx="12" cy="7.9" r=".6" fill="currentColor"/>',
+  pro: '<rect x="3" y="6.5" width="18" height="13" rx="2.5"/><path d="M8.5 6.5l1.4-2.2h4.2l1.4 2.2"/><circle cx="12" cy="13" r="3.6"/>',
   more: '<circle cx="6" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="18" cy="12" r="1.3"/>',
   heart: '<path d="M12 20s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.2a4.3 4.3 0 0 1 7.5 2.6C19.5 15.4 12 20 12 20z"/>',
   trash: '<path d="M4.5 6.5h15M9.5 6.5V4.5h5v2M6.5 6.5l1 13h9l1-13M10 10.5v6M14 10.5v6"/>',

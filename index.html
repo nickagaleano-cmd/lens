@@ -50,6 +50,7 @@
     <div id="hint" class="pill" hidden></div>
     <div id="motion-ask" hidden><button class="go" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h6M15 12h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="12" r="2.2" fill="currentColor"/></svg><span>Turn on the level</span></button><button class="x" type="button" aria-label="Not now">×</button></div>
     <div id="offline-pill" class="pill small" hidden></div>
+    <div id="res-badge" class="pill small" hidden aria-label="Photo resolution"></div>
     <div id="pose-match" class="pill small" hidden></div>
     <button id="ev-badge" class="pill small" hidden aria-label="Reset exposure"></button>
     <div id="zoom-pills" role="group" aria-label="Zoom"></div>
@@ -89,6 +90,7 @@
       <button class="chip" id="c-auto" aria-label="Auto-capture"></button>
       <button class="chip" id="c-ev" aria-label="Exposure"></button>
       <button class="chip" id="c-pose" aria-label="Pose guides"></button>
+      <button class="chip" id="c-pro" aria-label="Pro Capture — use the iPhone camera"></button>
       <button class="chip" id="c-more" aria-label="More settings"></button>
     </div>
     <div id="modes" role="tablist" aria-label="Camera mode"></div>
@@ -128,6 +130,7 @@
   </footer>
   <button id="lib-add" class="fab" aria-label="Import from Photos"></button>
   <input id="file-in" type="file" accept="image/*" multiple hidden>
+  <input id="pro-in" type="file" accept="image/*" capture="environment" hidden>
   <input id="backup-in" type="file" accept=".zip,application/zip" multiple hidden>
 </section>
 
@@ -152,6 +155,7 @@
     <button id="vw-edit" class="txt pill-btn">Edit</button>
     <button id="vw-album" class="icon" aria-label="Add to album"></button>
     <button id="vw-suggest-btn" class="icon" aria-label="Find best frame"></button>
+    <button id="vw-info" class="icon" aria-label="Photo info"></button>
     <button id="vw-del" class="icon danger" aria-label="Delete"></button>
   </footer>
 </section>
@@ -182,6 +186,7 @@
     <svg id="ed-mask" hidden></svg>
     <div id="ed-label" class="pill small" hidden>Original</div>
     <button id="ed-revert" hidden></button>
+    <div id="ed-ov" class="ov-switch" role="group" aria-label="Show original or edited" hidden></div>
   </div>
   <div id="ed-panel">
     <div id="ed-tool"></div>

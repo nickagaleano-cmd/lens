@@ -105,6 +105,13 @@ export async function findFrames(src, aspects) {
   return call('find', { bmp, aspects }, [bmp]);
 }
 
+// Auto Edit styles: faces, eyes, subject, horizon and best crops of a still.
+export async function analyzeStyle(src) {
+  if (!(await initVision())) return null;
+  const bmp = await toBitmap(src, 640);
+  return call('style', { bmp }, [bmp]);
+}
+
 export async function scoreBurst(srcs, rois = null) {
   if (!(await initVision())) return null;
   const bmps = await Promise.all(srcs.map(s => toBitmap(s, rois?.length ? 1024 : 512)));
@@ -118,8 +125,41 @@ export async function checkEyes(src, rois = null) {
   return call('eyes', { bmp, rois }, [bmp], 4000);
 }
 
-export async function segmentPerson(src) {
+// The model is made for people close to the camera. Pass the detected people
+// ([{box}] in 0–1) and it looks at just that part, so small or distant people
+// and groups get a proper mask too.
+export async function segmentPerson(src, people = null) {
   if (!(await initVision())) return null;
+  if (people?.length) {
+    const W = src.naturalWidth || src.width, H = src.naturalHeight || src.height;
+    let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+    for (const { box: b } of people) { x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h); }
+    const m = 0.15 * Math.max((x1 - x0) * W, (y1 - y0) * H);
+    x0 = Math.max(0, x0 * W - m); y0 = Math.max(0, y0 * H - m); x1 = Math.min(W, x1 * W + m); y1 = Math.min(H, y1 * H + m);
+    const cw = x1 - x0, ch = y1 - y0;
+    if (cw > 8 && ch > 8 && cw * ch < 0.7 * W * H) {
+      const mk = (w, h) => Object.assign(document.createElement('canvas'), { width: Math.max(1, Math.round(w)), height: Math.max(1, Math.round(h)) });
+      const s = Math.min(1, 512 / Math.max(cw, ch)), part = mk(cw * s, ch * s);
+      part.getContext('2d').drawImage(src, x0, y0, cw, ch, 0, 0, part.width, part.height);
+      const bmp = await createImageBitmap(part);
+      const r = await call('segment', { bmp }, [bmp]);
+      if (!r) return null;
+      // put the partial mask back in its place in a full-picture mask
+      const pm = mk(r.w, r.h), pg = pm.getContext('2d'), id = pg.createImageData(r.w, r.h);
+      for (let i = 0; i < r.data.length; i++) { id.data[i * 4] = r.data[i]; id.data[i * 4 + 3] = 255; }
+      pg.putImageData(id, 0, 0);
+      const k = Math.min(1, 1024 / Math.max(W, H)), full = mk(W * k, H * k), fg = full.getContext('2d', { willReadFrequently: true });
+      fg.fillStyle = '#000'; fg.fillRect(0, 0, full.width, full.height);
+      fg.imageSmoothingQuality = 'high';
+      fg.drawImage(pm, x0 * k, y0 * k, cw * k, ch * k);
+      const px = fg.getImageData(0, 0, full.width, full.height).data, data = new Uint8Array(full.width * full.height);
+      let on = 0;
+      for (let i = 0; i < data.length; i++) { data[i] = px[i * 4]; on += data[i] > 127; }
+      const out = { w: full.width, h: full.height, data, coverage: on / data.length, partCoverage: r.coverage };
+      part.width = pm.width = full.width = 1;
+      return out;
+    }
+  }
   const bmp = await toBitmap(src, 512);
   return call('segment', { bmp }, [bmp]);
 }

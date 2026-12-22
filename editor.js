@@ -6,7 +6,10 @@ import { Renderer, withShared, outputSize, geoInfo, geoAffine, normalizeEdits, i
 import { applyFx, composeBase, isCreativeNeutral, preloadLayers } from './creative.js';
 import { creativeMethods, hideSnack } from './creative-ui.js';
 import { PRESETS, LIGHT, COLOR, SPLIT, GRADE_WHEELS, DETAIL, SECTION_KEYS, PORTRAIT, loadCustomPresets, saveCustomPreset, deleteCustomPreset, applyLook, presetName } from './presets.js';
-import { analyzeStill, segmentPerson } from './vision.js';
+import { analyzeStill, segmentPerson, analyzeStyle } from './vision.js';
+import { STYLES, styleName, measure, recipe, applyStyle, enhancedIn, setStrength, removeStyle } from './styles.js';
+import { exportFiles } from './render.js';
+import { shareFiles } from './util.js';
 import { seedFor, loadMask, makeDerived } from './render.js';
 import { CurveEditor } from './curves.js';
 import { MaskOverlay, newMask } from './masks.js';
@@ -56,7 +59,10 @@ export class Editor {
     $('#ed-redo').onclick = () => this.redo();
     $('#ed-done').onclick = () => this.finish();
     $('#ed-cancel').onclick = () => this.cancel();
-    $('#ed-auto').onclick = () => this.autoEnhance();
+    $('#ed-auto').onclick = () => this.setTab('auto');
+    // Original / Edited: a sticky switch (tap), next to the hold-to-compare button
+    $('#ed-ov').innerHTML = '<button data-v="orig">Original</button><button data-v="edit" class="on">Edited</button>';
+    $('#ed-ov').onclick = ev => { const b = ev.target.closest('button'); if (b) this.setOriginalView(b.dataset.v === 'orig'); };
     $('#ed-history').onclick = () => this.historyPanel();
     $('#ed-more').onclick = () => this.moreMenu();
     this.overlay = new MaskOverlay(this);
@@ -87,6 +93,7 @@ export class Editor {
     await this._gpu();
     this.custom = await loadCustomPresets().catch(() => []);
     this.ratio = 'free'; this.maskIdx = this.e.masks.length ? 0 : -1;
+    this.styleInfo = null; this.styleThumbs = new Map(); this.styleBusy = null; this.showOriginal = false; this._syncOv();
     this.thumbs = new Map(); this.frameThumbs = null; this.frameThumbKey = null; this.tones = null;
     this.selId = null; this.stkSeg = 'stickers'; this.pickFn = null; this.adjSub = 'light';
     // fonts and stickers used by this photo, so the first preview is complete
@@ -221,6 +228,21 @@ export class Editor {
     $('#ed-undo').disabled = this.hi === 0;
     $('#ed-redo').disabled = this.hi >= this.hist.length - 1;
     $('#ed-revert').hidden = isNeutral(this.e);
+    this._syncOv();
+  }
+  _syncOv() {
+    const neutral = isNeutral(this.e);
+    if (neutral && this.showOriginal) this.showOriginal = false;
+    $('#ed-ov').hidden = neutral;
+    $$('#ed-ov button').forEach(b => b.classList.toggle('on', (b.dataset.v === 'orig') === !!this.showOriginal));
+  }
+  // Shows the untouched original (no edits, no crop) until switched back.
+  setOriginalView(on) {
+    if (!!on === !!this.showOriginal) return;
+    this.showOriginal = !!on;
+    this._syncOv();
+    $('#ed-label').hidden = !on; $('#ed-label').textContent = on ? 'Original · untouched' : 'Original';
+    this.draw();
   }
   get changed() { return JSON.stringify(this.e) !== JSON.stringify(normalizeEdits(this.rec.edits)) || JSON.stringify(this.smartOut()) !== JSON.stringify(this.rec.smart || null); }
   // Smart-crop record to save: "applied" means the current crop *is* the smart frame.
@@ -265,6 +287,8 @@ export class Editor {
         this._makePresetThumbs();
         toast(`Saved “${name}”`);
       });
+      item('share', 'Export edited', () => this.exportVersion('edited'));
+      item('share', 'Export original (untouched)', () => this.exportVersion('original'));
       item('history', 'Snapshots…', () => this.snapshotsPanel());
       item('plus', 'Save as a copy', () => this.saveCopy());
       item('undo', 'Reset all edits (keep crop)', () => { const geo = this.e.geo; this.e = normalizeEdits({ geo }); this.commit('Reset all'); this.setTab(this.tab); });
@@ -290,6 +314,7 @@ export class Editor {
     this.raf = requestAnimationFrame(() => { this.raf = 0; this._draw(); });
   }
   _draw() {
+    if (this.showOriginal) { this._drawOriginal(); return; }
     const e = this.e, tab = this.tab, cropMode = tab === 'crop';
     const crop = cropMode ? FULL : e.geo.crop;
     const [iw, ih] = outputSize(e.geo, this.W, this.H, crop);
@@ -328,6 +353,21 @@ export class Editor {
     this._placeLayers();
   }
 
+  _drawOriginal() {
+    const stage = $('#ed-stage'), availW = stage.clientWidth - 24, availH = stage.clientHeight - 24;
+    if (availW < 10 || availH < 10 || !this.src) return;
+    const dpr = Math.min(devicePixelRatio || 1, 3), W = this.fullW, H = this.fullH;
+    const fit = Math.min((availW * dpr) / W, (availH * dpr) / H, 1);
+    const ow = Math.max(1, Math.round(W * fit)), oh = Math.max(1, Math.round(H * fit));
+    if (this.canvas.width !== ow || this.canvas.height !== oh) { this.canvas.width = ow; this.canvas.height = oh; }
+    const cssW = Math.min(availW, (availH * W) / H), cssH = (cssW * H) / W;
+    this.canvas.style.width = `${cssW}px`; this.canvas.style.height = `${cssH}px`;
+    this.ctx.imageSmoothingQuality = 'high';
+    this.ctx.drawImage(this.src, 0, 0, ow, oh);
+    this.cropEl.hidden = true; this.overlay.hide();
+    if (this.lc) this.lc.hidden = true;
+  }
+
   // ---------- tabs ----------
   setTab(tab, { redraw = true } = {}) {
     if (tab === 'adjust') tab = this.adjSub || 'light';
@@ -350,7 +390,7 @@ export class Editor {
       light: () => (this.sub.light === 'curves' ? this._curvesUI() : this._sliders('light', LIGHT)),
       color: () => (this.sub.color === 'hsl' ? this._hslUI() : this._sliders('color', COLOR)),
       grade: () => this._gradeUI(), detail: () => this._sliders('detail', DETAIL), effects: () => this._fxUI(), masks: () => this._masksUI(),
-      portrait: () => this._portraitUI(), crop: () => this._cropUI() })[tab]();
+      portrait: () => this._portraitUI(), crop: () => this._cropUI(), auto: () => this._autoUI() })[tab]();
     if (!redraw) this.tool.scrollTop = keep;
     if (redraw) this.draw(); else this._placeLayers();
   }
@@ -694,8 +734,9 @@ export class Editor {
     this.segState = 'busy';
     return (this.segP = (async () => {
       try {
-        const r = await segmentPerson(this.src);
-        if (!r || r.coverage < 0.01) this.segState = 'empty';
+        const people = (await this._analyzeStyle().catch(() => null))?.A?.people;
+        const r = await segmentPerson(this.src, people);
+        if (!r || (r.partCoverage ?? r.coverage) < (r.partCoverage != null ? 0.03 : 0.01)) this.segState = 'empty';
         else {
           const c = maskCanvas(r);
           this.seg = c; this.renderer.setSeg(c); this.segState = 'ready';
@@ -722,6 +763,127 @@ export class Editor {
     }
     note.textContent = 'Blur and light the background behind the person. Adjustable any time.';
     this._sliders('portrait', PORTRAIT);
+  }
+
+  // ---------- Auto Edit by style ----------
+  // Measures the photo (pixels + on-device AI) once, then each style builds
+  // adjustments for this photo. Applied as ordinary edits (styles.js).
+  _styleCtx(extra = {}) {
+    const g = this.e.geo;
+    return { geoPlain: !g.rot && !g.flip && Math.abs(g.straighten) < 0.05, aspect: this.fullW / this.fullH, masksUsed: this.e.masks.filter(m => !this.e.autoStyle?.maskIds?.includes(m.id)).length,
+      segReady: this.segState === 'ready', letterbox: !!this.e.autoStyle?.letterbox, ...extra };
+  }
+  _analyzeStyle() {
+    return (this.styleBusy ||= (async () => {
+      const P = measure(this.small);
+      const A = await Promise.race([analyzeStyle(this.small).catch(() => null), new Promise(r => setTimeout(() => r(null), 5000))]);
+      if (A) A.aspect = this.small.width / this.small.height;
+      this.styleInfo = { P, A };
+      this._makeStyleThumbs();
+      return this.styleInfo;
+    })());
+  }
+  async _makeStyleThumbs() {
+    if (!this.small || !this.styleInfo) return;
+    const size = 112, rec = this.rec, { P, A } = this.styleInfo;
+    const base = structuredClone(this.e);
+    removeStyle(base);
+    base.masks = []; base.bokeh = 0;
+    const [iw, ih] = outputSize(base.geo, this.small.width, this.small.height);
+    const sq = Math.min(iw, ih), c = base.geo.crop;
+    base.geo.crop = { x: c.x + (c.w * (1 - sq / iw)) / 2, y: c.y + (c.h * (1 - sq / ih)) / 2, w: (c.w * sq) / iw, h: (c.h * sq) / ih };
+    await withShared(async r => {
+      r.setImage(this.small, this.small.width, this.small.height);
+      for (const st of STYLES) {
+        if (this.rec !== rec || !this.small) break;
+        try {
+          const ed = structuredClone(base);
+          applyStyle(ed, recipe(st.id, P, A, { geoPlain: false }), 100, {}, enhancedIn(ed, rec.meta?.enhanced));
+          await r.setLut(ed.preset);
+          r.render(ed, size, size);
+          const t = makeCanvas(size, size);
+          t.getContext('2d').drawImage(r.canvas, 0, 0);
+          this.styleThumbs.set(st.id, t);
+          const slot = $(`.style-tile[data-id="${st.id}"] canvas`, this.tool);
+          if (slot) slot.replaceWith(cloneCanvas(t));
+        } catch { /* leave blank */ }
+      }
+      r.releaseImage();
+    });
+  }
+  async _autoUI() {
+    const cur = this.e.autoStyle;
+    const note = document.createElement('p');
+    note.className = 'tool-note';
+    note.textContent = cur ? `${styleName(cur.id)} — tuned for this photo: ${(cur.r?.notes || []).join(', ') || 'balanced to its light and colour'}.` : 'Pick a style. Each one reads this photo first — light, colour, faces, horizon — and adapts to it. Everything stays editable.';
+    const row = document.createElement('div');
+    row.className = 'hscroll styles-row';
+    for (const st of STYLES) {
+      const b = document.createElement('button');
+      b.className = 'preset style-tile' + (cur?.id === st.id ? ' on' : '');
+      b.dataset.id = st.id; b.title = st.desc;
+      b.append(this.styleThumbs.get(st.id) ? cloneCanvas(this.styleThumbs.get(st.id)) : makeCanvas(2, 2));
+      b.insertAdjacentHTML('beforeend', `<span>${esc(st.name)}</span>`);
+      b.onclick = () => this.applyStyleId(st.id);
+      row.append(b);
+    }
+    this.tool.append(row);
+    if (cur) {
+      this.tool.append(this._slider(`${styleName(cur.id)} strength`, () => this.e.autoStyle?.strength ?? 0, v => setStrength(this.e, v), 0, 100, 1, null, () => 100, 'Style '));
+      const acts = document.createElement('div');
+      acts.className = 'opt-row style-acts';
+      const btn = (label, fn, on = false) => { const x = document.createElement('button'); x.className = 'opt' + (on ? ' on' : ''); x.textContent = label; x.onclick = fn; acts.append(x); };
+      btn('Revert style', () => this.revertStyle());
+      if (cur.id === 'cinematic') btn('Letterbox 2.39:1', () => this.toggleLetterbox(), !!cur.letterbox);
+      btn('Fine-tune', () => this.setTab('light'));
+      this.tool.append(acts);
+    }
+    this.tool.append(note);
+    requestAnimationFrame(() => $('.style-tile.on', row)?.scrollIntoView({ inline: 'center', block: 'nearest' }));
+    if (!this.styleInfo) { note.textContent = 'Reading this photo…'; await this._analyzeStyle(); if (this.tab === 'auto') this.setTab('auto', { redraw: false }); }
+  }
+  async applyStyleId(id, extra = {}) {
+    if (this.styleApplying) return;
+    this.styleApplying = true;
+    try {
+      const { P, A } = await this._analyzeStyle();
+      if (id === 'portrait' && this.segState !== 'ready') { toast('Finding the person…', 3000); await this._ensureSeg(); }
+      const keep = { letterbox: extra.letterbox ?? (this.e.autoStyle?.id === id ? this.e.autoStyle.letterbox : false) };
+      const strength = this.e.autoStyle?.id === id ? this.e.autoStyle.strength : 100;
+      removeStyle(this.e);
+      const R = recipe(id, P, A, this._styleCtx({ letterbox: keep.letterbox }));
+      applyStyle(this.e, R, strength, keep, enhancedIn(this.e, this.rec.meta?.enhanced));
+      if (R.masks.length) this.maskIdx = this.e.masks.length - 1;
+      this.commit(`Auto Edit: ${styleName(id)}`);
+      this.setTab('auto');
+      if (id === 'cinematic' && keep.letterbox && !R.crop) toast('Letterbox needs an unrotated photo — reset rotation first', 2500);
+    } finally { this.styleApplying = false; }
+  }
+  revertStyle() {
+    if (!this.e.autoStyle) return;
+    const name = styleName(this.e.autoStyle.id);
+    removeStyle(this.e);
+    this.maskIdx = Math.min(this.maskIdx, this.e.masks.length - 1);
+    this.commit(`Removed ${name}`);
+    this.setTab('auto');
+    toast(`${name} removed — your own edits are kept`, 1800);
+  }
+  toggleLetterbox() { const st = this.e.autoStyle; if (st?.id === 'cinematic') this.applyStyleId('cinematic', { letterbox: !st.letterbox }); }
+
+  // Export from the editor: the current edit, or the untouched original.
+  async exportVersion(version) {
+    try {
+      let files;
+      if (version === 'original') {
+        const o = await getOriginal(this.rec.id);
+        const ext = (o.type || 'image/jpeg').split('/')[1].replace('jpeg', 'jpg');
+        files = [new File([o], `Lens_${this.rec.id}_original.${ext}`, { type: o.type || 'image/jpeg', lastModified: this.rec.created })];
+      } else {
+        toast('Rendering…', 60000);
+        files = await exportFiles({ ...this.rec, edits: structuredClone(this.e) }, { format: 'jpeg', size: 'full' });
+      }
+      shareFiles(files);
+    } catch { toast('Export failed — try again'); }
   }
 
   // ---------- auto enhance ----------

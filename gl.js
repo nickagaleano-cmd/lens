@@ -34,6 +34,7 @@ export const DEFAULT_EDITS = Object.freeze({
   fx: { leak: 0, dust: 0, burn: 0, glow: 0, duo: 0, glitch: 0, halftone: 0, motion: 0, duoPair: 0, motionDir: 0 },
   size: { id: 'orig', fit: 'fill', bg: 'blur', color: '#ffffff', n: 3, ar: '4:5', px: 0.5, py: 0.5 },
   layers: [],
+  autoStyle: null, // Auto Edit style: { id, strength, recipe, applied amounts } (styles.js)
 });
 const LEGACY_BORDER = { white: 'white', black: 'black', polaroid: 'polaroid', film: 'film35', specs: 'specs' };
 // Frames retired when the frame set was redesigned → closest current frame (and border size).
@@ -56,7 +57,7 @@ export function normalizeEdits(e) {
 }
 // Keys that make up a "look" (copy/paste, custom presets). Geometry, masks and
 // portrait blur are specific to one photo.
-export const LOOK_KEYS = Object.keys(DEFAULT_EDITS).filter(k => !['v', 'geo', 'masks', 'bokeh', 'bgExp', 'border', 'frame', 'fx', 'size', 'layers'].includes(k));
+export const LOOK_KEYS = Object.keys(DEFAULT_EDITS).filter(k => !['v', 'geo', 'masks', 'bokeh', 'bgExp', 'border', 'frame', 'fx', 'size', 'layers', 'autoStyle'].includes(k));
 export const isNeutral = e => JSON.stringify(normalizeEdits(e)) === JSON.stringify(DEFAULT_EDITS);
 
 // ---------- shaders ----------
