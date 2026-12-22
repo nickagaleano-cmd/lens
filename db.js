@@ -102,6 +102,7 @@ async function store(rec, original, p, m) {
 export const putRaw = (rec, { original, preview, mask }) => store(rec, unpack(original), preview, mask);
 
 export async function savePhoto(rec, preview) {
+  if (preview) delete rec.scores; // the picture changed: its scores are worked out again
   const p = preview ? await pack(preview) : null;
   if (rec.broken) return; // a placeholder for an unreadable record must never overwrite it
   return run(db => {
@@ -111,6 +112,14 @@ export async function savePhoto(rec, preview) {
     return done(t);
   });
 }
+
+// Adds the scores to a photo's record, and touches nothing else on it. Skipped if
+// the photo was deleted or edited in the meantime.
+export const saveScores = (id, scores) => run(db => {
+  const t = db.transaction('photos', 'readwrite'), st = t.objectStore('photos'), r = st.get(id);
+  r.onsuccess = () => { const p = r.result; if (p && p.id === id && (p.editedAt || 0) === scores.e) st.put({ ...p, scores }); };
+  return done(t);
+});
 
 // Every photo, newest first, read one by one: a damaged record becomes a
 // placeholder ({ broken: true }) instead of failing the whole library.

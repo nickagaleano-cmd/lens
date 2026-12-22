@@ -5,8 +5,8 @@ import { listPhotos, savePhoto, getOriginal, getPreview, deletePhotos, pack, unp
 import { makeDerived, exportFiles, renderPhoto, EXPORT_SIZES, previewSide } from './render.js';
 import { normalizeEdits, freshEdits, withShared, geoInfo, isNeutral } from './gl.js';
 import { PRESETS, loadCustomPresets, applyLook } from './presets.js';
-import { analyzeStill, scoreBurst } from './vision.js';
-import { aesthetic } from './aesthetic.js';
+import { analyzeStill } from './vision.js';
+import { scoreRecs } from './photoscore.js';
 import { iou } from './score.js';
 import { FULL as FULL_CROP, geoKeyOf, geoCanvas, pickFrame, smartValid, sameCrop } from './frames.js';
 import { readExif } from './exif.js';
@@ -744,15 +744,13 @@ async function dismissSuggestion(rec) {
 
 // ============================================================ best shot (after a burst)
 // ============================================================ AI ranking (burst best shot, best photos)
-// Raw per-photo signals: sharpness, open eyes, smiles, framing (MediaPipe +
-// rules) and an aesthetic score (NIMA). Any model can be missing: aesthetic
-// falls back to null, and the rule-based signals still rank the photos.
-async function scoreImages(imgs) {
-  const vis = await scoreBurst(imgs).catch(() => null);
-  if (!vis) return null;
-  const aes = [];
-  for (const im of imgs) aes.push((await aesthetic(im).catch(() => null))?.[0] ?? null);
-  return vis.map((v, i) => ({ ...v, aes: aes[i] }));
+// Raw per-photo signals come from photoscore.js: sharpness, open eyes, smiles,
+// framing (MediaPipe + rules) and an aesthetic score (NIMA). They're saved when a
+// photo is taken; only photos without scores are looked at here. Any model can be
+// missing: the rule-based signals still rank the photos.
+async function scoreImages(recs, onProgress) {
+  const sc = await scoreRecs(recs, { onProgress, stop: () => app.screen() === 'camera' });
+  return sc.map(v => v && { ...v });
 }
 // Normalises across the whole set and adds total (0–1).
 function combineScores(list) {
@@ -773,12 +771,9 @@ export async function bestShot(ids) {
   const recs = ids.map(id => photos.find(p => p.id === id)).filter(Boolean);
   if (recs.length < 3) return;
   toast('Picking the best shot…', 8000);
-  const imgs = [];
-  for (const r of recs) imgs.push(await decodeImage(await getPreview(r.id)));
-  const scores = await scoreImages(imgs).catch(() => null);
-  imgs.forEach(i => i.close?.());
+  const scores = await scoreRecs(recs).then(l => l.map(v => v && { ...v })).catch(() => null);
   hideToast();
-  if (!scores) return;
+  if (!scores || scores.some(v => !v)) return;
   combineScores(scores);
   const total = scores.map(s => s.total);
   const aesOK = scores.some(s => s.aes != null);
@@ -818,19 +813,12 @@ async function findBestPhotos() {
   await reload();
   const recs = photos.slice().sort((a, b) => b.created - a.created).slice(0, 300);
   if (recs.length < 2) { toast('Take a few photos first'); return; }
-  const scored = [];
-  for (let i = 0; i < recs.length; i += 8) {
-    toast(`Ranking your photos… ${Math.min(i + 8, recs.length)} of ${recs.length}`, 60000);
-    const batch = recs.slice(i, i + 8), imgs = [];
-    for (const r of batch) { try { imgs.push(await decodeImage(await getPreview(r.id))); } catch { imgs.push(null); } }
-    const ok = batch.filter((_, k) => imgs[k]), okImgs = imgs.filter(Boolean);
-    const sc = okImgs.length ? await scoreImages(okImgs) : [];
-    okImgs.forEach(x => x.close?.());
-    if (!sc) { toast('Couldn’t rank photos — the on-device models didn’t load'); return; }
-    sc.forEach((v, k) => scored.push({ rec: ok[k], ...v }));
-    if (app.screen() === 'camera') { hideToast(); return; }
-  }
+  toast('Ranking your photos…', 60000);
+  const sc = await scoreImages(recs, (n, of) => toast(`Ranking your photos… ${n} of ${of} new`, 60000)).catch(() => []);
   hideToast();
+  if (app.screen() === 'camera') return;
+  const scored = recs.map((rec, i) => sc[i] && { rec, ...sc[i] }).filter(Boolean);
+  if (scored.length < 2) { toast('Couldn’t rank photos — the on-device models didn’t load'); return; }
   combineScores(scored).sort((a, b) => b.total - a.total);
   const n = Math.min(12, Math.max(3, Math.round(scored.length * 0.2)));
   const top = scored.slice(0, n), aesOK = scored.some(s => s.aes != null);

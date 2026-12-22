@@ -22,10 +22,14 @@ const g = canvas.getContext('2d', { willReadFrequently: true });
 const input = new Float32Array(S * S * 3);
 
 // One crop (normalized {x,y,w,h}, or null for the whole image) → score 1–10.
+// The model looks at a square. The middle square of the picture is used, never a
+// squeezed copy: squashing made people thin and horizons steep before scoring.
 function score(model, bmp, c) {
   const W = bmp.width, H = bmp.height;
   const r = c || { x: 0, y: 0, w: 1, h: 1 };
-  g.drawImage(bmp, r.x * W, r.y * H, Math.max(1, r.w * W), Math.max(1, r.h * H), 0, 0, S, S);
+  const w = Math.max(1, r.w * W), h = Math.max(1, r.h * H), q = Math.min(w, h);
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(bmp, r.x * W + (w - q) / 2, r.y * H + (h - q) / 2, q, q, 0, 0, S, S);
   const px = g.getImageData(0, 0, S, S).data;
   for (let i = 0, j = 0; i < px.length; i += 4) {
     input[j++] = px[i] / 127.5 - 1; input[j++] = px[i + 1] / 127.5 - 1; input[j++] = px[i + 2] / 127.5 - 1;
@@ -40,14 +44,16 @@ function score(model, bmp, c) {
 }
 
 onmessage = async ({ data }) => {
-  const { id, bitmap, crops } = data;
+  const { id, bitmap, crops, bitmaps } = data; // one picture with crops, or a whole set of pictures
   try {
     const model = await load();
-    const scores = (crops?.length ? crops : [null]).map(c => score(model, bitmap, c));
+    if (data.warm) { g.fillRect(0, 0, S, S); score(model, canvas, null); }
+    const scores = data.warm ? [] : bitmaps ? bitmaps.map(b => score(model, b, null)) : (crops?.length ? crops : [null]).map(c => score(model, bitmap, c));
     postMessage({ id, ok: true, scores });
   } catch (e) {
     postMessage({ id, ok: false, error: String(e?.message || e) });
   } finally {
     bitmap?.close?.();
+    bitmaps?.forEach(b => b.close?.());
   }
 };

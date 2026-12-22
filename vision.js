@@ -28,7 +28,7 @@ function ensure() {
     setStatus('failed', 'worker crashed: ' + (e.message || 'no message'));
     for (const p of pending.values()) p.reject(new Error('Vision worker crashed'));
     pending.clear();
-    worker = null;
+    worker = null; initP = null; faceWarm = null;
   };
   return worker;
 }
@@ -60,7 +60,7 @@ export function initVision() {
   setStatus('loading');
   const t0 = performance.now();
   initP = call('init').then(r => { setStatus('ready', `${Math.round(performance.now() - t0)} ms`); dlog('ai', 'models', r); return true; },
-    e => { failures++; worker?.terminate(); worker = null; setStatus('failed', e.message); initP = null; return false; });
+    e => { failures++; worker?.terminate(); worker = null; faceWarm = null; setStatus('failed', e.message); initP = null; return false; });
   return initP;
 }
 // Frames keep failing although the models loaded: give up on the AI for now.
@@ -73,7 +73,7 @@ export function visionBroken(why) {
 // Frees the worker (models + GPU contexts) — used under memory pressure.
 export function stopVision() {
   worker?.terminate();
-  worker = null; initP = null;
+  worker = null; initP = null; faceWarm = null;
   for (const p of pending.values()) p.reject(new Error('stopped'));
   pending.clear();
   if (status !== 'failed') setStatus('idle');
@@ -117,6 +117,32 @@ export async function scoreBurst(srcs, rois = null) {
   const bmps = await Promise.all(srcs.map(s => toBitmap(s, rois?.length ? 1024 : 512)));
   return call('bestshot', { bmps, rois }, bmps);
 }
+
+// Loads the eyes/smile model ahead of time, so the first auto shot gets a real check.
+let faceWarm = null;
+export const warmFace = () => (faceWarm ||= call('warmFace', {}, [], 30000).then(r => { if (!r?.ok) faceWarm = null; return !!r?.ok; }, () => { faceWarm = null; return false; }));
+
+// AUTO's burst, step 1: subject sharpness of every frame (small copies only).
+export async function burstSharpness(frames, box = null, timeout = 2500) {
+  const bmps = await Promise.all(frames.map(f => toBitmap(f, 384)));
+  return call('burstfast', { bmps, box }, bmps, timeout);
+}
+// Cuts the head areas (0–1 of the picture) out of a frame as 256 px pictures.
+export async function faceCrops(frame, rois) {
+  const W = frame.width, H = frame.height, out = [];
+  for (const q of rois.slice(0, 6)) {
+    const x = Math.max(0, q.x * W), y = Math.max(0, q.y * H), x1 = Math.min(W, (q.x + q.w) * W), y1 = Math.min(H, (q.y + q.h) * H);
+    if (x1 - x < 12 || y1 - y < 12) continue;
+    const s = 256 / Math.max(q.w * W, q.h * H), c = document.createElement('canvas');
+    c.width = c.height = 256;
+    c.getContext('2d').drawImage(frame, x, y, x1 - x, y1 - y, (x - q.x * W) * s, (y - q.y * H) * s, (x1 - x) * s, (y1 - y) * s);
+    out.push(await createImageBitmap(c));
+    c.width = c.height = 1;
+  }
+  return out;
+}
+// Step 2: eyes and smiles, on the face pictures of a few frames. sets: one array of crops per frame.
+export const checkFaces = (sets, timeout = 3000) => call('faces', { sets }, sets.flat(), timeout);
 
 // Eyes open? For AUTO's people shots. → { faces, open } or null when the AI is off.
 export async function checkEyes(src, rois = null) {

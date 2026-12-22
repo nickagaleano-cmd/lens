@@ -4,10 +4,11 @@ import { $, $$, clamp, icon, toast, withSpinner, installTapFeel, store, uid, can
 import { Camera, DemoSource } from './camera.js';
 import { Framer } from './framing.js';
 import { MODES, MODE, iou } from './score.js';
-import { aesthetic, aestheticReady, stopAesthetic } from './aesthetic.js';
+import { aesthetic, aestheticAll, aestheticReady, stopAesthetic, warmAesthetic } from './aesthetic.js';
 import { POSES, figureSVG, poseMatch } from './poses.js';
-import { initVision, visionStatus, onVisionStatus, call, stopVision, visionBroken, segmentPerson, checkEyes, scoreBurst } from './vision.js';
+import { initVision, visionStatus, onVisionStatus, call, stopVision, visionBroken, segmentPerson, checkEyes, warmFace, burstSharpness, faceCrops, checkFaces } from './vision.js';
 import { AutoPilot, sceneName, GOOD } from './autopilot.js';
+import { queueScore, whenIdle } from './photoscore.js';
 import { Level } from './level.js';
 import { diag, dlog, dset } from './diag.js';
 import { installDebugTaps } from './debug.js';
@@ -18,16 +19,19 @@ const RATIOS = { '3:4': 3 / 4, '1:1': 1, '4:5': 4 / 5, '9:16': 9 / 16, '16:9': 1
 const RATIO_KEYS = Object.keys(RATIOS);
 const GRIDS = ['off', 'thirds', 'golden', 'center'];
 const TIMERS = [0, 3, 10];
-const DEFAULTS = { view: 'photo', autoShoot: true, autoKeepAll: false, autoDebug: false, flash: 'off', tray: false, ratioPrev: '3:4', mode: 'auto', ratio: '3:4', grid: 'thirds', timer: 0, burst: false, autoCap: false, level: true, sound: true, maxRes: true, processing: 'natural', hist: false, zebra: false, facing: 'environment', zoom: 1, ev: 0, guide: true, bias: {} };
+const DEFAULTS = { view: 'photo', autoMode: 'people', autoShoot: true, autoKeepAll: false, autoDebug: false, flash: 'off', tray: false, ratioPrev: '3:4', mode: 'auto', ratio: '3:4', grid: 'thirds', timer: 0, burst: false, autoCap: false, level: true, sound: true, maxRes: true, processing: 'natural', hist: false, zebra: false, facing: 'environment', zoom: 1, ev: 0, guide: true, bias: {} };
 const S = Object.fromEntries(Object.entries(DEFAULTS).map(([k, v]) => [k, store.get(k, v)]));
-// The mode wheel shows four views; each picks a framing mode (and Square a ratio).
-// AUTO: the AI recognises the scene, frames and zooms, and shoots by itself.
-const VIEWS = [{ id: 'auto', label: 'Auto' }, { id: 'photo', label: 'Photo' }, { id: 'portrait', label: 'Portrait' }, { id: 'square', label: 'Square' }];
-if (S.view === 'smart') S.view = 'auto'; // the old manual scene picker became AUTO
+// The mode wheel. PEOPLE and LANDSCAPE are the two AUTO modes: the AI recognises
+// the scene, frames and zooms, coaches, and shoots by itself. Photo, Portrait and
+// Square pick a framing mode (and Square a ratio).
+const VIEWS = [{ id: 'people', label: 'People', auto: true }, { id: 'landscape', label: 'Landscape', auto: true }, { id: 'photo', label: 'Photo' }, { id: 'portrait', label: 'Portrait' }, { id: 'square', label: 'Square' }];
+const isAutoView = v => v === 'people' || v === 'landscape';
+if (!isAutoView(S.autoMode)) S.autoMode = 'people';
+if (S.view === 'smart' || S.view === 'auto') S.view = S.autoMode; // the single AUTO became two modes: open the one used last
 if (!VIEWS.some(v => v.id === S.view)) S.view = 'photo';
 const modeFor = v => (v === 'portrait' ? 'portrait' : 'auto');
-const isAuto = () => S.view === 'auto';
-const pilot = new AutoPilot();
+const isAuto = () => isAutoView(S.view);
+const pilot = new AutoPilot(S.autoMode);
 S.mode = modeFor(S.view);
 if (S.view === 'square') S.ratio = '1:1';
 const isStandalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches;
@@ -372,7 +376,7 @@ document.addEventListener('visibilitychange', () => {
     hiddenAt = Date.now();
     if (counting) counting.cancel = true;
     stopCamera();
-    stopAesthetic();
+    stopAesthetic(); aesWarm = false;
   } else {
     // Long background stints: iOS may have reclaimed the worker's GPU contexts.
     if (Date.now() - hiddenAt > 120000) stopVision();
@@ -458,7 +462,7 @@ function setView(id) {
   applyMode(modeFor(id));
   renderModes();
   if (reframe) { layout(); framer.reset(); }
-  if (id === 'auto' || was === 'auto') enterAuto(id === 'auto');
+  if (isAuto() || isAutoView(was)) enterAuto(isAuto());
 }
 function applyMode(id) {
   if (id !== S.mode) {
@@ -580,7 +584,7 @@ $('#c-timer').onclick = () => { S.timer = cycle(TIMERS, S.timer); save('timer');
 $('#c-burst').onclick = () => { S.burst = !S.burst; save('burst'); syncChips(); toast(S.burst ? 'Burst on — tap for 5, hold for more. Lens picks the best.' : 'Burst off', 1800); };
 $('#c-auto').onclick = () => {
   if (isAuto()) { toggleAutoShoot(); return; }
-  if (!guideOn()) { toast(framingOn() ? 'Turn the framing guide on to use auto-capture' : 'Auto-capture works in the framing modes (Auto, Portrait, Group…)', 2500); return; }
+  if (!guideOn()) { toast(framingOn() ? 'Turn the framing guide on to use auto-capture' : 'Auto-capture works in the framing modes', 2500); return; }
   S.autoCap = !S.autoCap; save('autoCap'); syncChips();
   toast(S.autoCap ? 'Auto-capture: shoots when the box turns green and you hold still' : 'Auto-capture off', 2400);
 };
@@ -851,7 +855,7 @@ function syncFrameTools() {
   sn.setAttribute('aria-label', undo ? 'Back to your framing' : 'Snap to frame');
 }
 $('#guide-btn').onclick = () => {
-  if (isAuto()) { toast('AUTO always frames for you — switch to Photo to hide the guide', 2200); return; }
+  if (isAuto()) { toast('This mode always frames for you — switch to Photo to hide the guide', 2200); return; }
   if (!framingOn()) { toast('The framing guide isn’t used in Night', 1600); return; }
   S.guide = !S.guide; save('guide');
   if (S.guide) { lastSend = 0; initVision(); }
@@ -922,7 +926,7 @@ async function focusAt(X, Y) {
 }
 
 // ============================================================ motion: level + "is the phone moving?"
-let motionOn = false, roll = 0, pitch = 0, motionAt = 0, levelKnown = false, lastMoveAt = 0, lastFastAt = 0;
+let motionOn = false, roll = 0, pitch = 0, elev = null, elevAt = 0, motionAt = 0, levelKnown = false, lastMoveAt = 0, lastFastAt = 0;
 const level = new Level($('#level'));
 const needsMotionAsk = typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function';
 // iOS asks once per site; the permission must be requested from a tap. One request
@@ -943,7 +947,14 @@ async function enableMotion(asked = false, silent = false) {
   }
   motionOn = true; hideMotionAsk();
   addEventListener('devicemotion', onMotion);
-  addEventListener('deviceorientation', e => level.orientation(e, performance.now()));
+  addEventListener('deviceorientation', e => {
+    const now = performance.now();
+    level.orientation(e, now);
+    if (e.beta == null || e.gamma == null) return;
+    // how far the back camera looks up (+) or down (−), however the phone is turned
+    const v = (Math.asin(clamp(-Math.cos((e.beta * Math.PI) / 180) * Math.cos((e.gamma * Math.PI) / 180), -1, 1)) * 180) / Math.PI;
+    elev = elev == null || now - elevAt > 600 ? v : elev + 0.25 * (v - elev); elevAt = now;
+  });
 }
 // The one-tap prompt: shown on iPhone until motion is allowed (or declined).
 function maybeAskMotion() {
@@ -980,7 +991,7 @@ function paintLevel(now) {
 
 // ============================================================ analysis loop (worker) + overlay (main, 60 fps)
 let aiMsg = null;
-let lastAnaView = '', lastT = performance.now(), lastSend = 0, busy = false, result = null, vErrors = 0, vRestarts = 0, zebraMask = null, zebraCanvas = null, hintKey = '', lastLuma = 128;
+let lastAnaView = '', lastAnaSize = '', lastT = performance.now(), lastSend = 0, busy = false, result = null, vErrors = 0, vRestarts = 0, zebraMask = null, zebraCanvas = null, hintKey = '', lastLuma = 128;
 const anaCanvas = makeCanvas(2, 2), anaCtx = anaCanvas.getContext('2d');
 
 // Adaptive rate: fast while the phone (or scene) moves, slow when still.
@@ -1003,7 +1014,7 @@ function tick(now) {
   if (screen !== 'camera' || !camRunning || !cam.ready) { if (level.visible) paintLevel(now); return; }
   paintLevel(now);
   if (stage.clientWidth !== laidOut.w || stage.clientHeight !== laidOut.h) layout();
-  if (!busy && !snapAnim && now > zoomSettle && wantsVision() && now - lastSend > analysisInterval(now)) sendFrame(now);
+  if (!busy && !snapAnim && !burstBusy && now > zoomSettle && wantsVision() && now - lastSend > analysisInterval(now)) sendFrame(now);
   framer.step(dt, now, { roll, levelKnown, zoom: cam.zoom, moving: now - lastFastAt < 450, dark: lastLuma < 14 });
   drawOverlay(now);
   updateHint();
@@ -1040,19 +1051,21 @@ async function sendFrame(now) {
     const vx0 = clamp(Math.min(ax, bx), 0, g.VW), vx1 = clamp(Math.max(ax, bx), 0, g.VW), vy0 = clamp(Math.min(ay, by), 0, g.VH), vy1 = clamp(Math.max(ay, by), 0, g.VH);
     const [sx0, sy0] = videoToScreen(cam.mirrored ? vx1 : vx0, vy0, g), [sx1, sy1] = videoToScreen(cam.mirrored ? vx0 : vx1, vy1, g);
     const E = { x: Math.min(sx0, sx1), y: Math.min(sy0, sy1), w: Math.abs(sx1 - sx0), h: Math.abs(sy1 - sy0) };
-    const vw = vx1 - vx0, vh = vy1 - vy0, s = Math.min(1, (lowPower ? 320 : 480) / Math.max(vw, vh));
+    const vw = vx1 - vx0, vh = vy1 - vy0, s = Math.min(1, (lowPower ? 320 : now - lastMoveAt > 2000 ? 384 : 480) / Math.max(vw, vh)); // still for a while: less detail is enough
     const w = Math.max(16, Math.round(vw * s)), h = Math.max(16, Math.round(vh * s));
     if (anaCanvas.width !== w || anaCanvas.height !== h) { anaCanvas.width = w; anaCanvas.height = h; }
     anaCtx.setTransform(1, 0, 0, 1, 0, 0);
     if (cam.mirrored) { anaCtx.translate(w, 0); anaCtx.scale(-1, 1); }
     anaCtx.drawImage(video, vx0, vy0, vw, vh, 0, 0, w, h);
     const vfr = { x: (F.x - E.x) / E.w, y: (F.y - E.y) / E.h, w: F.w / E.w, h: F.h / E.h };
-    const want = { framing: guideOn(), pose: !!S.pose, hist: S.hist, zebra: S.zebra, classify: isAuto() };
+    const want = { framing: guideOn(), pose: !!S.pose, hist: S.hist, zebra: S.zebra, classify: isAuto() && S.view };
+    // steady with a person in view: look for objects less often; scenery: look for bodies less often
+    const pace = { objects: result?.people > 0 && now - lastMoveAt > 800 && (!isAuto() || pilot.looked(now)) ? 4 : 2, pose: S.view === 'landscape' ? 2 : 1 };
     const view0 = viewState();
     // AI ready → the worker adds people/objects; otherwise (loading, failed)
     // basic mode frames by horizon and saliency right here, so the box always works.
     ai = visionStatus() === 'ready';
-    const args = { bmp: ai ? await createImageBitmap(anaCanvas) : anaCanvas, vf: vfr, mode: isAuto() ? pilot.mode() : S.mode, prev: framer.raw, want };
+    const args = { bmp: ai ? await createImageBitmap(anaCanvas) : anaCanvas, vf: vfr, mode: isAuto() ? pilot.mode() : S.mode, prev: framer.raw, want, pace };
     const res = ai ? await call('frame', args, [args.bmp]) : (await sceneMod()).analyzeFrame(args);
     if (ai) vErrors = 0;
     dset('framing', `${ai ? 'AI' : 'basic'} · ${Math.round(anaMs)} ms/frame · ${res.people ?? 0} people · ${res.crop ? res.kind : 'no subject'}`);
@@ -1064,7 +1077,9 @@ async function sendFrame(now) {
       if (!lowPower && anaFrames > 8 && anaMs > 160) { lowPower = true; dlog('ai', `slow analysis (${Math.round(anaMs)} ms) → low-power mode`); }
     }
     // image motion right after a zoom/pan is our own doing, not the phone or subject moving
-    const vk = `${view0.Z.toFixed(3)},${Math.round(view0.px)},${Math.round(view0.py)}`, sameView = vk === lastAnaView; lastAnaView = vk;
+    const vk = `${view0.Z.toFixed(3)},${Math.round(view0.px)},${Math.round(view0.py)}`, ak = `${w}x${h}`;
+    if (ak !== lastAnaSize) { if (lastAnaSize && result) res.motion = Math.min(res.motion, result.motion ?? 0); lastAnaSize = ak; } // another picture size isn't movement
+    const sameView = vk === lastAnaView; lastAnaView = vk;
     if (sameView && res.motion > 7) lastMoveAt = t;
     if (sameView && res.motion > 16) lastFastAt = t;
     lastLuma = res.luma ?? 128;
@@ -1232,7 +1247,7 @@ function updateHint() {
   else if (isAuto()) {
     const st = visionStatus(), d = pilot.decision;
     if (aiMsg && performance.now() < aiMsg.until) h = aiMsg;
-    else if (!d && (st === 'loading' || st === 'idle')) h = { key: 'aload', text: 'AUTO · AI loading…', muted: true };
+    else if (!d && (st === 'loading' || st === 'idle')) h = { key: 'aload', text: 'AI loading…', muted: true };
     else if (d) h = { key: 'auto', text: d.text, icon: d.ok ? 'check' : 'auto', ok: d.ok, muted: !d.ok && !d.p && /Looking|Not sure|Tap to shoot/.test(d.text) };
   } else if (guideOn()) {
     const st = visionStatus();
@@ -1280,20 +1295,30 @@ function autoCapture(now) {
 // ============================================================ AUTO mode
 // The pilot (autopilot.js) decides; this part acts: zooms to its framing,
 // checks eyes, fires a short burst, keeps the best frame, offers "Not this one".
-let zoomSettle = 0, autoBusy = false, autoZoomAt = 0, limitSince = 0, stepBackAt = -1e9, autoView = null, userZoomAt = 0, lostAt = 0;
+let cutAt = 0, zoomSettle = 0, autoBusy = false, burstBusy = false, lensAt = 0, autoLensOn = false, aesWarm = false, autoZoomAt = 0, limitSince = 0, stepBackAt = -1e9, autoView = null, userZoomAt = 0, lostAt = 0;
 let eyesBusy = false, eyesAt = 0, lastTarget = null, targetMovedAt = 0, autoFaults = 0, autoBroken = false, lastShotId = null, undoTimer = 0, dbgAt = 0;
 const MIN_CROP_LONG = 1280; // a digital crop never goes below this many pixels on its long side
 
 function enterAuto(on) {
-  pilot.reset(); lostAt = 0; autoView = null; lastTarget = null; clearMoment();
+  if (counting?.auto) counting.cancel = true;
+  if (on) { S.autoMode = S.view; save('autoMode'); }
+  pilot.setKind(S.autoMode, performance.now());
+  lostAt = 0; autoView = null; lastTarget = null; settled = null; lensAt = 0; clearMoment();
   $('#auto-undo').hidden = true;
   $('#auto-debug').hidden = !(on && S.autoDebug);
+  if (autoLensOn && cam.lens === 'ultra' && camRunning) { autoLensOn = false; cam.setZoom(1).then(() => { framer.reset(); applyVideoTransform(); renderZoomPills(); }); }
+  else if (cam.digital > 1.001 || cam.hw > 1.001) autoZoomOut(true); // each mode starts from the full view
   if (on) {
-    framer.reset(); lastSend = 0;
-    initVision();
+    framer.reset(); result = null; lastSend = 0;
+    initVision().then(ok => { if (ok) warmModels(); });
     if (!needsMotionAsk || store.get('motionAsk', '') === 'granted') enableMotion(); // else the one-tap prompt offers it
-  } else if (cam.digital > 1.001 || cam.hw > 1.001) autoZoomOut(true);
+  }
   syncChips(); syncFrameTools();
+}
+// The models a mode needs for its first shot, loaded ahead of it.
+function warmModels() {
+  if (S.view === 'people') warmFace();
+  if (S.view === 'landscape' && !lowPower && !aesWarm) warmAesthetic().then(r => { aesWarm = !!r; });
 }
 function toggleAutoShoot() {
   S.autoShoot = !S.autoShoot; save('autoShoot'); syncChips();
@@ -1405,32 +1430,32 @@ function autoTick(now) {
   // track how long the suggested frame has stayed put
   if (t && lastTarget && iou(t, lastTarget) > 0.9) { /* steady */ } else { targetMovedAt = now; lastTarget = t ? { ...t } : null; }
   if (t) lostAt = 0; else if (!lostAt) lostAt = now;
-  const steadyMs = now - lastMoveAt;
+  const steadyMs = now - lastMoveAt, aiReady = visionStatus() === 'ready';
   // 1) zoom to the composition the pilot settled on
   const zoomFree = !snapAnim && !autoBusy && now - userZoomAt > 4000 && now - autoZoomAt > 700;
   const holding = !snapAnim && now >= zoomSettle && holdsFrame(result?.box);
-  if (zoomFree && !holding && t && !framer.aligned && now - targetMovedAt > 200 && steadyMs > 250) { // as soon as there's a subject
-    if (pilot.type === 'landscape' && cam.ultraId && cam.zoom > 0.6 && !autoView) setUltraWide();
-    else autoZoomTo(t);
+  if (zoomFree && steadyMs > 250 && aiReady && autoLens(now)) return;
+  if (zoomFree && aiReady && (!isAuto() || pilot.looked(now)) && !pilot.needChange && !holding && t && !framer.aligned && now - targetMovedAt > 200 && steadyMs > 250) { // as soon as there's a subject
+    autoZoomTo(t);
   }
   if (zoomFree && lostAt && now - lostAt > 2500 && (cam.digital > 1.01 || cam.hw > 1.01) && autoView) autoZoomOut();
   // something changed since the last shot? (phone moved, subject moved, enough time)
   if (pilot.needChange) pilot.sceneMoved(now, lastFastAt > (pilot.shot?.t ?? 0) ? 'moved' : t && pilot.shot?.box && iou(t, pilot.shot.box) < 0.6 ? 'subject' : null);
-  // 2) eyes: checked a few times a second while people are in the frame
-  const aiReady = visionStatus() === 'ready';
-  if (pilot.wantsEyes() && aiReady && !eyesBusy && t && now - eyesAt > (pilot.score >= 60 ? 250 : 600) && camRunning) {
+  // 2) eyes and smiles: checked a few times a second while people are in the frame
+  if (pilot.wantsEyes() && aiReady && !eyesBusy && !burstBusy && t && now - eyesAt > (pilot.score >= 60 ? 250 : 600) && camRunning) {
     eyesBusy = true; eyesAt = now;
-    const c = cam.grab(captureRect(), 1280);
-    checkEyes(c, headRois()).then(r => { if (r) pilot.eyes = { ...r, t: performance.now() }; }).catch(() => {}).finally(() => { eyesBusy = false; freeCanvas(c); });
+    liveEyes().then(r => { if (r) pilot.eyes = { ...r, t: performance.now() }; }).catch(() => {}).finally(() => { eyesBusy = false; });
   }
   // 3) everyone inside the frame (couples / groups)
   let allIn = true;
   if (result?.members?.length > 1) { const A = F.w / F.h, m = 0.015; allIn = result.members.every(b => b.x > m && b.y > -0.02 && b.x + b.w < A - m); }
+  // zoomed in and somebody got cut off: let go of this framing and make room
+  if (allIn) cutAt = 0; else if (!cutAt) cutAt = now; else if (now - cutAt > 400 && cam.digital * (cam.hasHwZoom ? cam.hw : 1) > 1.01 && settled) settled = null;
   // Can't zoom closer without dropping below full quality: if the whole subject
   // is in the picture, the framing counts as done (better a wider shot than none).
   const A = F.w / F.h, b = result?.box;
   const fits = !!b && b.x > -0.01 && b.y > -0.01 && b.x + b.w < A + 0.01 && b.y + b.h < 1.01;
-  const scenery = pilot.type === 'landscape' || pilot.type === 'architecture';
+  const scenery = pilot.kind === 'landscape';
   // scenery wider than the frame: shoot it as wide as the camera goes (or the ultra-wide, where there is one)
   // Too close to fit the ideal framing: after a moment, a close-up is fine as long as the
   // important part is whole (every head for people, most of the animal or thing otherwise).
@@ -1439,16 +1464,21 @@ function autoTick(now) {
     if (pilot.people) closeOK = !!result.eyes?.length && result.eyes.every(e => e && e.y - 0.5 * (e.head || 0.05) > -0.02 && e.x > 0.02 && e.x < A - 0.02);
     else { const ix = Math.max(0, Math.min(A, b.x + b.w) - Math.max(0, b.x)), iy = Math.max(0, Math.min(1, b.y + b.h) - Math.max(0, b.y)); closeOK = (ix * iy) / (b.w * b.h || 1) > 0.6; }
   }
+  // a selfie is as wide as the arm is long: whole heads are enough
+  const heads = pilot.people && cam.facing === 'user' && !snapAnim && !!result?.eyes?.length && result.eyes.every(e => e && e.y - 0.6 * (e.head || 0.05) > -0.02 && e.x > 0.04 && e.x < A - 0.04);
+  if (heads && cam.zoom < 1.02) closeOK = true;
   const atLimit = closeOK || !!autoView && ( (pilot.zoomLimit === 'Step closer' && (fits || scenery)) || (scenery && !!pilot.zoomLimit));
   const zooming = !!snapAnim || now < zoomSettle;
   const d = pilot.decide({
     now, target: !!t, fit: Math.max(framer.fit, atLimit || holding ? 0.9 : 0), zooming, zoomLimit: atLimit ? null : pilot.zoomLimit,
     luma: lastLuma, clipHi: result?.clipHi, steadyMs, roll, pitch, levelKnown: levelKnown && now - motionAt < 1000,
-    allIn, autoShoot: S.autoShoot, busy: autoBusy || shooting || bursting, aiReady, broken: false,
+    elev: elev == null || now - elevAt > 1000 ? null : cam.facing === 'user' ? -elev : elev, front: cam.facing === 'user', zoom: cam.zoom, A,
+    allIn, autoShoot: S.autoShoot, busy: autoBusy || shooting || bursting, aiReady, aiFailed: visionStatus() === 'failed',
   });
   paintShutterRing(pilot.type === 'none' ? 0 : d.score / 100, d.score >= GOOD && !d.fail);
   // 4) rolling buffer of the moment: full-quality frames with their live score
-  if (!zooming && !autoBusy && !d.fail && d.score >= 55 && now - momentAt > MOMENT_EVERY) bufferMoment(now, d.score);
+  // (LANDSCAPE only: PEOPLE takes a fresh burst after its countdown)
+  if (scenery && !pilot.night && !zooming && !autoBusy && !d.fail && d.score >= 55 && now - momentAt > MOMENT_EVERY) bufferMoment(now, d.score);
   if (d.fail && d.fail !== 'eyes' && d.fail !== 'ready' && moment.length) clearMoment();
   if (d.fire) fireAuto();
   paintAutoDebug(now);
@@ -1462,7 +1492,7 @@ function bufferMoment(now, score) {
   const rect = captureRect(), key = `${Math.round(rect.x)},${Math.round(rect.y)},${Math.round(rect.w)},${Math.round(rect.h)}`;
   if (key !== momentKey) { clearMoment(); momentKey = key; }
   momentAt = now;
-  moment.push({ t: now, score, canvas: cam.grab(rect), rois: pilot.people ? headRois() : null });
+  moment.push({ t: now, score, canvas: cam.grab(rect) });
   while (moment.length > MOMENT_MAX || (moment.length && now - moment[0].t > MOMENT_AGE)) freeCanvas(moment.shift().canvas);
 }
 function clearMoment() { moment.forEach(m => freeCanvas(m.canvas)); moment = []; momentKey = ''; }
@@ -1477,13 +1507,54 @@ function headRois() {
     return { x: (e.x - side / 2) / A, y: e.y - side * 0.45, w: side / A, h: side };
   }).filter(Boolean);
 }
-async function setUltraWide() {
-  autoZoomAt = performance.now();
+// Eyes and smiles right now: only the head areas are cut out of the live picture.
+let blindEyes = 0;
+async function liveEyes() {
+  const rois = headRois();
+  if (!rois?.length) return null;
+  const r = captureRect(), crops = [];
+  for (const q of rois.slice(0, 6)) {
+    const x0 = clamp(q.x, 0, 1), y0 = clamp(q.y, 0, 1), x1 = clamp(q.x + q.w, 0, 1), y1 = clamp(q.y + q.h, 0, 1);
+    if ((x1 - x0) * r.w < 12 || (y1 - y0) * r.h < 12) continue;
+    const c = cam.grab({ x: r.x + r.w * (cam.mirrored ? 1 - x1 : x0), y: r.y + r.h * y0, w: r.w * (x1 - x0), h: r.h * (y1 - y0) }, 256);
+    crops.push(await createImageBitmap(c)); freeCanvas(c);
+  }
+  if (!crops.length) return null;
+  const f = (await checkFaces([crops], 4000))[0];
+  if (f.faces) { blindEyes = 0; return { faces: f.faces, open: f.eyes, smile: f.smile }; }
+  if (++blindEyes % 3 !== 1) return { faces: 0, open: null, smile: null };
+  const c = cam.grab(r, 640), e = await checkEyes(c).catch(() => null); // very close or tilted faces: look at the whole picture
+  freeCanvas(c);
+  return e && { faces: e.faces, open: e.open, smile: null };
+}
+// LANDSCAPE picks the lens: 0.5× for wide views, squares and streets; 1× for a
+// single building (so it doesn't lean) and at night (the main lens sees more
+// light). At most one change until the phone is pointed somewhere else.
+function lensFor() {
+  const pl = result?.place;
+  if (!pl || pilot.type === 'none') return null;
+  if (pilot.night || pilot.type === 'architecture') return 1;
+  if (pilot.type === 'city') return 0.5;
+  return pl.skyOpen > 0.3 ? 0.5 : null; // an open view; a forest or a close-up keeps the lens it has
+}
+function autoLens(now) {
+  if (pilot.kind !== 'landscape' || !cam.ultraId || cam.facing !== 'environment' || pilot.needChange || now - pilot.lockedAt < 500) return false;
+  if (lensAt && lastFastAt < lensAt) return false;
+  const want = lensFor(), have = cam.lens === 'ultra' ? 0.5 : 1;
+  if (!want || want === have) return false;
+  lensAt = now;
+  setLens(want);
+  return true;
+}
+async function setLens(z) {
+  autoZoomAt = performance.now(); zoomSettle = autoZoomAt + 4000; // no judging while the camera changes over
   const a = viewState();
-  await cam.setZoom(0.5); snapBase = null;
-  framer.remap(box => remapBox(box, a, viewState())); result = null; lastSend = 0;
-  renderZoomPills(); applyVideoTransform();
-  autoView = viewState();
+  try {
+    await cam.setZoom(z); snapBase = null; autoLensOn = z < 1; settled = null;
+    framer.remap(box => remapBox(box, a, viewState())); result = null; lastSend = 0;
+    renderZoomPills(); applyVideoTransform();
+    autoView = viewState();
+  } catch (e) { dlog('auto', 'lens change failed', e); healCamera(); } finally { lensAt = performance.now(); zoomSettle = lensAt + 350; }
 }
 // The score ring around the shutter: fills as the moment gets better, yellow from 70.
 function paintShutterRing(p, good = false) {
@@ -1507,59 +1578,128 @@ function localSharp(c) {
   return s2 / n - (s / n) ** 2;
 }
 
-// The auto shot: the buffered frames of this moment plus two fresh ones are
-// rated (live score + sharpness + open eyes) and the best is kept; the rest are
-// dropped (or kept too, if "Keep all" is on). A closed-eyes best is thrown away.
+// The auto shot. PEOPLE: a short countdown, then 3 fresh frames. LANDSCAPE: the
+// buffered frames of this moment plus two fresh ones, or a stack of 6 at night.
 async function fireAuto() {
   if (autoBusy || !camRunning || !cam.ready) return;
   autoBusy = true;
-  const t0 = performance.now(), type = pilot.type, liveScore = pilot.score;
-  let cands = [];
+  const kind = pilot.kind;
   try {
-    const rect = captureRect();
-    feedback();
-    // the moment so far (same framing only) + two fresh frames
-    cands = moment.filter(m => t0 - m.t < MOMENT_AGE).map(m => ({ canvas: m.canvas, score: m.score, t: m.t }));
-    moment = moment.filter(m => !cands.some(c => c.canvas === m.canvas)); clearMoment();
-    await new Promise(r => requestAnimationFrame(r));
-    for (let i = 0; i < 2; i++) {
-      if (i) { await cam.nextFrame(); await sleep(40); }
-      cands.push({ canvas: cam.grab(rect), score: liveScore, t: performance.now() });
-    }
-    const frames = cands.map(c => c.canvas);
-    let q = null;
-    if (visionStatus() === 'ready') q = await Promise.race([scoreBurst(frames, pilot.people ? headRois() : null), sleep(5000).then(() => null)]).catch(() => null);
-    const viaAI = !!q;
-    if (!q) q = frames.map(c => ({ sharp: localSharp(c), eyes: null, faces: 0 }));
-    cands.forEach((c, i) => Object.assign(c, { sharp: q[i].sharp, eyes: q[i].eyes, faces: q[i].faces, smile: q[i].smile }));
-    const best = AutoPilot.pick(cands), bs = cands[best];
-    const people = ['person', 'couple', 'group'].includes(type);
-    const why = people && bs.faces && bs.eyes != null && bs.eyes < 0.5 ? 'Eyes closed — trying again' : null;
-    pilot.lastBurst = { at: t0, n: cands.length, best, viaAI, buffered: cands.length - 2, scores: cands.map(x => ({ live: x.score, sharp: Math.round(x.sharp), eyes: x.eyes == null ? null : +x.eyes.toFixed(2), total: x.total, ago: Math.round(t0 - x.t) })), rejected: why };
-    if (why) { pilot.onReject(performance.now(), why); frames.forEach(freeCanvas); return; }
-    const { freshEdits } = await glMod();
-    const make = (canvas, i) => {
-      const edits = freshEdits();
-      if (softEv) edits.exposure = Math.round(softEv * 50);
-      // level horizons and buildings as an editable straighten
-      edits.geo.straighten = pilot.straighten(type);
-      return {
-        id: uid(), created: Date.now() + i, w: canvas.width, h: canvas.height, fav: false, albums: [], edits, smart: null,
-        meta: shotMeta({ mode: 'auto', scene: type, score: cands[i].score, burst: S.autoKeepAll, best: i === best }),
-      };
-    };
-    const rec = make(frames[best], best);
-    flyToThumb(frames[best], rect);
-    queueSave(rec, frames[best]);
-    frames.forEach((c, i) => { if (i === best) return; if (S.autoKeepAll) queueSave(make(c, i), c); else freeCanvas(c); });
-    lastShotId = rec.id;
-    pilot.onShot(performance.now(), { box: framer.target ? { ...framer.target } : null, id: rec.id, score: bs.score });
-    showUndo();
+    if (kind === 'people' && !(await autoCountdown())) return;
+    if (!isAuto() || pilot.kind !== kind || !camRunning || !cam.ready) return;
+    burstBusy = true;
+    if (kind === 'landscape' && pilot.night) await autoNight(); else await autoBurst(kind);
   } catch (e) {
-    cands.forEach(c => freeCanvas(c.canvas));
     autoFault(e);
     toast('Auto shot failed — tap to shoot', 1800);
-  } finally { autoBusy = false; }
+  } finally { autoBusy = burstBusy = false; }
+}
+// 3-2-1 for selfies, 2-1 with the back camera. The shutter button cancels it; it
+// also stops by itself when someone leaves the frame or the phone swings away.
+async function autoCountdown() {
+  const el = $('#countdown'), n = cam.facing === 'user' ? 3 : 2, ms = cam.facing === 'user' ? 800 : 600, t0 = performance.now();
+  const me = counting = { cancel: false, auto: true };
+  let badAt = 0, lost = false;
+  const watch = () => {
+    const now = performance.now(), f = pilot.decision?.fail;
+    if (['subject', 'everyone', 'light', 'ai'].includes(f)) badAt ||= now; else badAt = 0;
+    lost = lost || (badAt && now - badAt > 500) || lastFastAt > t0 + 150;
+    return me.cancel || lost || !camRunning || !isAuto() || screen !== 'camera';
+  };
+  shutter.classList.add('counting');
+  try {
+    count: for (let i = n; i > 0; i--) {
+      el.hidden = false; el.textContent = i;
+      el.classList.remove('tick'); void el.offsetWidth; el.classList.add('tick');
+      for (const end = performance.now() + ms; performance.now() < end;) { await sleep(40); if (watch()) break count; }
+    }
+    // someone just blinked: give them a moment
+    for (const end = performance.now() + 700; !watch() && pilot.eyesFresh(performance.now()) && pilot.eyes.faces && pilot.eyes.open < 0.5 && performance.now() < end;) await sleep(40);
+  } finally { el.hidden = true; shutter.classList.remove('counting'); if (counting === me) counting = null; }
+  if (me.cancel) pilot.cancelArm(performance.now());
+  else if (lost) pilot.onReject(performance.now(), 'Moved — hold still for the next one');
+  return !me.cancel && !lost && camRunning && isAuto();
+}
+
+async function autoBurst(kind) {
+  const t0 = performance.now(), type = pilot.type, liveScore = pilot.score, people = kind === 'people', rect = captureRect();
+  let cands = [];
+  try {
+    feedback();
+    if (!people) { // the moment so far (same framing only)
+      cands = moment.filter(m => t0 - m.t < MOMENT_AGE).map(m => ({ canvas: m.canvas, score: m.score, t: m.t }));
+      moment = moment.filter(m => !cands.some(c => c.canvas === m.canvas));
+    }
+    clearMoment();
+    const buffered = cands.length, rois = people ? headRois() : null, b = result?.box, A = F.w / F.h;
+    await new Promise(r => requestAnimationFrame(r));
+    for (let i = 0; i < (people ? 3 : 2); i++) {
+      if (i) { await cam.nextFrame(); await sleep(people ? 90 : 40); }
+      cands.push({ canvas: cam.grab(rect), score: liveScore, t: performance.now() });
+    }
+    const t1 = performance.now();
+    const how = await rateBurst(cands, kind, rois, b && { x: clamp(b.x / A, 0, 0.95), y: clamp(b.y, 0, 0.95), w: Math.min(1, b.w / A), h: Math.min(1, b.h) });
+    const best = AutoPilot.pick(cands, kind), bs = cands[best], ms = Math.round(performance.now() - t1);
+    const why = people && bs.faces && bs.eyes != null && bs.eyes < 0.5 ? 'Eyes closed — trying again' : null;
+    pilot.lastBurst = { at: t0, n: cands.length, best, buffered, ms, ...how, scores: cands.map(x => ({ live: x.score, sharp: Math.round(x.sharp), eyes: x.eyes == null ? null : +x.eyes.toFixed(2), aes: x.aes == null ? null : +x.aes.toFixed(2), out: !!x.out, total: x.total, ago: Math.round(t0 - x.t) })), rejected: why };
+    dlog('auto', `burst check: ${ms} ms (${how.steps}) for ${cands.length} frames`);
+    if (why) { pilot.onReject(performance.now(), why); cands.forEach(c => freeCanvas(c.canvas)); return; }
+    const recs = [];
+    for (let i = 0; i < cands.length; i++) recs[i] = i === best || S.autoKeepAll ? await autoRec(cands[i].canvas, type, { score: cands[i].score, burst: S.autoKeepAll, best: i === best }, i) : null;
+    flyToThumb(bs.canvas, rect);
+    queueSave(recs[best], bs.canvas);
+    cands.forEach((c, i) => { if (i === best) return; if (recs[i]) queueSave(recs[i], c.canvas); else freeCanvas(c.canvas); });
+    autoDone(recs[best], bs.score);
+  } catch (e) { cands.forEach(c => freeCanvas(c.canvas)); throw e; }
+}
+// The burst check, slimmed to what decides: 1) sharpness of the subject on small
+// copies, 2) eyes and smiles (PEOPLE) or 3) the aesthetic model (LANDSCAPE) for
+// the few sharpest only. The subject and heads come from the last live frame.
+async function rateBurst(cands, kind, rois, box) {
+  const ai = visionStatus() === 'ready', ta = performance.now();
+  let q = ai ? await burstSharpness(cands.map(c => c.canvas), kind === 'people' ? box : null).catch(() => null) : null;
+  const viaAI = !!q;
+  q ||= cands.map(c => ({ sharp: localSharp(c.canvas) }));
+  cands.forEach((c, i) => { c.sharp = q[i].sharp; c.eyes = null; c.faces = 0; });
+  const top = cands.slice().sort((x, y) => y.sharp - x.sharp).slice(0, 3);
+  cands.forEach(c => (c.out = !top.includes(c)));
+  const tb = performance.now();
+  let what = 'sharpness only';
+  if (viaAI && kind === 'people' && rois?.length) {
+    const r = await checkFaces(await Promise.all(top.map(c => faceCrops(c.canvas, rois)))).catch(() => null);
+    if (r?.some(f => f.model)) { what = 'eyes'; top.forEach((c, i) => Object.assign(c, { eyes: r[i].eyes, faces: r[i].faces, smile: r[i].smile })); }
+    if (r && !r.some(f => f.faces)) { const e = await checkEyes(top[0].canvas).catch(() => null); if (e?.faces) Object.assign(top[0], { eyes: e.open, faces: e.faces }); } // no face in the cut-outs: look at the whole picture once
+  } else if (kind === 'landscape' && aesWarm && !lowPower) {
+    const two = top.slice(0, 2), r = await aestheticAll(two.map(c => c.canvas), 900);
+    if (r) { what = 'aesthetic'; two.forEach((c, i) => (c.aes = r[i])); }
+  }
+  return { viaAI, eyesChecked: what === 'eyes', steps: `sharpness ${Math.round(tb - ta)} · ${what} ${Math.round(performance.now() - tb)}` };
+}
+async function autoNight() {
+  const type = pilot.type, score = pilot.score, rect = captureRect(), t0 = performance.now();
+  clearMoment();
+  pilot.flash = { text: 'Night — hold still', until: t0 + 1500 };
+  const { captureNight } = await import('./night.js');
+  const canvas = await captureNight(cam, rect);
+  feedback();
+  const rec = await autoRec(canvas, type, { score, night: true });
+  Object.assign(rec.edits, { exposure: Math.round(softEv * 50) + 20, shadows: 25, nr: 25 });
+  pilot.lastBurst = { at: t0, n: 6, best: 0, buffered: 0, ms: Math.round(performance.now() - t0), viaAI: false, steps: 'night: 6 frames stacked', scores: [], rejected: null };
+  flyToThumb(canvas, rect);
+  queueSave(rec, canvas);
+  autoDone(rec, score);
+}
+async function autoRec(canvas, type, meta, i = 0) {
+  const { freshEdits } = await glMod();
+  const edits = freshEdits();
+  if (softEv) edits.exposure = Math.round(softEv * 50);
+  edits.geo.straighten = pilot.straighten(type); // level horizons and walls, as an editable straighten
+  return { id: uid(), created: Date.now() + i, w: canvas.width, h: canvas.height, fav: false, albums: [], edits, smart: null, meta: shotMeta({ mode: 'auto', scene: type, ...meta }) };
+}
+function autoDone(rec, score) {
+  lastShotId = rec.id;
+  pilot.onShot(performance.now(), { box: framer.target ? { ...framer.target } : null, id: rec.id, score });
+  showUndo();
 }
 function showUndo() {
   const b = $('#auto-undo');
@@ -1588,15 +1728,16 @@ function paintAutoDebug(now) {
   el.style.top = `${F.y + 64}px`;
   const d = pilot.decision, r = result, sc = pilot.ema, esc2 = x => String(x).replace(/[&<]/g, c => (c === '&' ? '&amp;' : '&lt;'));
   const top = Object.entries(sc).sort((a, b) => b[1] - a[1]);
+  const pl = r?.place, L = pilot.lastBurst, deg = v => (v == null ? '–' : `${v.toFixed(0)}°`);
   const lines = [
-    `<b>AUTO</b> · AI ${visionStatus()}${r?.basic ? ' (rule-based)' : ''} · ${Math.round(anaMs)} ms/frame · zoom ${cam.zoom.toFixed(2)}× (lens ${(cam.hasHwZoom ? cam.hw : 1).toFixed(2)} × crop ${cam.digital.toFixed(2)})`,
-    `scene <b>${pilot.type}</b> ${sceneName(pilot.type, pilot.count) ? '(' + sceneName(pilot.type, pilot.count) + ')' : ''} · confidence ${pilot.conf.toFixed(2)}${pilot.type !== 'none' ? ` · locked ${((now - pilot.lockedAt) / 1000).toFixed(1)} s` : ''}`,
-    'scores ' + top.map(([k, v]) => `${k} ${v.toFixed(2)}`).join(' · '),
-    r ? `frame: ${r.people ?? 0} people · ${r.kind || 'no subject'} · luma ${Math.round(r.luma ?? 0)} · motion ${(r.motion ?? 0).toFixed(1)} · sharp ${r.sharp ?? '–'}${r.horizon ? ` · horizon ${r.horizon.angle.toFixed(1)}°` : ''}${r.sym != null ? ` · sym ${r.sym.toFixed(2)}` : ''}` : 'frame: —',
-    d?.parts ? `<b>score ${d.score}</b> · ` + Object.keys(d.weights).map(k => `${k} ${Math.round((d.parts[k] ?? 1) * d.weights[k])}/${d.weights[k]}`).join(' · ') + ` · buffer ${moment.length}` : '',
+    `<b>${S.view.toUpperCase()}</b> · AI ${visionStatus()}${r?.basic ? ' (rule-based)' : ''} · ${Math.round(anaMs)} ms/frame · zoom ${cam.zoom.toFixed(2)}× (${cam.lens === 'ultra' ? 'ultra-wide ' : ''}lens ${(cam.hasHwZoom ? cam.hw : 1).toFixed(2)} × crop ${cam.digital.toFixed(2)})`,
+    `scene <b>${pilot.type}</b> ${sceneName(pilot.type, pilot.count) ? '(' + sceneName(pilot.type, pilot.count) + ')' : ''} · confidence ${pilot.conf.toFixed(2)}${pilot.type !== 'none' ? ` · locked ${((now - pilot.lockedAt) / 1000).toFixed(1)} s` : ''} · ` + top.map(([k, v]) => `${k} ${v.toFixed(2)}`).join(' · '),
+    r ? `frame: ${r.people ?? 0} people · luma ${Math.round(r.luma ?? 0)} · motion ${(r.motion ?? 0).toFixed(1)} · sharp ${r.sharp ?? '–'}${r.horizon ? ` · horizon ${r.horizon.y.toFixed(2)} / ${r.horizon.angle.toFixed(1)}°` : ''} · camera ${deg(elev == null ? null : cam.facing === 'user' ? -elev : elev)}`
+      + (r.light ? ` · face ${r.light.face} / behind ${r.light.back ?? '–'}` : '') + (pl ? ` · urban ${pl.urban} green ${pl.green.toFixed(2)} sky ${pl.skyOpen.toFixed(2)} lines ${pl.vp?.s ?? 0}${r.block ? ` · ${r.block.what} in the way` : ''}` : '') : 'frame: —',
+    d?.parts ? `<b>score ${d.score}</b> · ` + Object.keys(d.weights).map(k => `${k} ${Math.round((d.parts[k] ?? 1) * d.weights[k])}/${d.weights[k]}`).join(' · ') + (moment.length ? ` · buffer ${moment.length}` : '') : '',
     d ? 'stops ' + d.gates.map(g => `<span class="${g.ok ? 'yes' : 'no'}">${g.ok ? '✓' : '✗'}${g.id}${g.info ? ' ' + esc2(g.info) : ''}</span>`).join('  ') : '',
-    d ? `decision: ${d.fire ? 'SHOOT — ' + esc2(d.why) : S.autoShoot ? (d.fail ? 'waiting — ' + esc2(d.why) : esc2(d.why)) : 'auto-shoot off'}${d.unsure ? ' · below 70 for 5 s → tap to shoot' : ''}` : '',
-    pilot.lastBurst ? `last shot: best of ${pilot.lastBurst.n} (${pilot.lastBurst.buffered} buffered)${pilot.lastBurst.viaAI ? ' · AI' : ' · sharpness only'} → ${pilot.lastBurst.rejected ? 'rejected: ' + esc2(pilot.lastBurst.rejected) : 'kept #' + (pilot.lastBurst.best + 1)} · ` + pilot.lastBurst.scores.map(x => `${x.total}(${x.live}${x.eyes != null ? ' e' + x.eyes : ''})`).join(' ') : 'last shot: —',
+    d ? `decision: ${d.fire || counting?.auto ? 'SHOOT — ' + esc2(d.fire ? d.why : pilot.lastFire?.why) : S.autoShoot ? (d.fail ? 'waiting — ' + esc2(d.why) : esc2(d.why)) : 'auto-shoot off'}${d.unsure ? ' · below 70 for 5 s → tap to shoot' : ''}` : '',
+    L ? `last shot: <b>burst check: ${L.ms} ms</b> (${L.steps}) · best of ${L.n}${L.buffered ? ` (${L.buffered} buffered)` : ''} → ${L.rejected ? 'rejected: ' + esc2(L.rejected) : 'kept #' + (L.best + 1)}` + (L.scores.length ? ' · ' + L.scores.filter(x => !x.out).map(x => `${x.total}(${x.live}${x.eyes != null ? ' e' + x.eyes : ''}${x.aes != null ? ' a' + x.aes : ''})`).join(' ') : '') : 'last shot: —',
   ];
   el.innerHTML = lines.join('\n');
 }
@@ -1618,7 +1759,7 @@ shutter.addEventListener('pointerup', async () => {
   const wasHeld = held;
   release();
   if (!wasHeld) return;
-  if (counting) { counting.cancel = true; toast('Timer cancelled', 1000); return; }
+  if (counting) { toast(counting.auto ? 'Cancelled — tap again to shoot' : 'Timer cancelled', 1200); counting.cancel = true; return; }
   if (isAuto()) {
     if (autoBusy) return;
     // a tap always shoots now (the best buffered moment if AUTO was nearly there)
@@ -1720,7 +1861,7 @@ function flyToThumb(canvas, rect) {
 async function shoot() {
   if (shooting) return;
   shooting = true;
-  try { await withFlash(() => (S.mode === 'night' ? captureNightShot() : captureOne())); }
+  try { await withFlash(() => (S.mode === 'night' || (S.view === 'landscape' && pilot.night && performance.now() - lastMoveAt > 300) ? captureNightShot() : captureOne())); }
   finally { shooting = false; }
 }
 
@@ -1807,8 +1948,8 @@ function queueSave(rec, canvas, { portrait = false } = {}) {
       rec.thumb = await pack(thumb);
       await addPhoto(rec, original, preview);
       setThumb(thumb);
-      if (portrait) portraitJob(rec, canvas);
-      else freeCanvas(canvas);
+      if (portrait) portraitJob(rec, canvas).finally(() => queueScore(rec.id));
+      else { freeCanvas(canvas); queueScore(rec.id); }
     } catch (e) {
       toast(e?.name === 'QuotaExceededError' ? 'Storage full — delete or back up some photos' : 'Couldn’t save photo');
       freeCanvas(canvas);
@@ -1851,6 +1992,9 @@ async function portraitJob(rec, canvas) {
   finally { freeCanvas(canvas); }
 }
 
+// Photos are scored when nothing else needs the AI: not while AUTO is lining up or taking a shot.
+whenIdle(() => !lowPower && screen !== 'editor' && !autoBusy && !shooting && !bursting && !counting && !pending && (screen !== 'camera' || !isAuto() || pilot.needChange || pilot.score < 45));
+
 let thumbUrl = null;
 function setThumb(blob) {
   const t = $('#thumb');
@@ -1868,6 +2012,7 @@ async function flipCamera() {
   framer.reset(); result = null;
   softEv = hwEv = 0; S.ev = 0; save('ev'); $('#ev-badge').hidden = true;
   cam.zoom = 1; S.zoom = 1; save('zoom'); snapBase = null;
+  if (isAuto()) { if (counting?.auto) counting.cancel = true; pilot.reset(); autoView = null; settled = null; lastTarget = null; lensAt = 0; autoLensOn = false; clearMoment(); } // AUTO stays on, with a fresh look
   await startCamera(cam.facing === 'user' ? 'environment' : 'user');
 }
 $('#flip').onclick = flipCamera;
@@ -1912,10 +2057,10 @@ function openSettings() {
       <h3 class="sec">Processing</h3>
       <div class="row"><div>Photo look<small data-proc-sub></small></div><div class="seg-pick" data-proc><button data-v="natural">Natural</button><button data-v="enhanced">Enhanced</button></div></div>
       <p class="tool-note">Every photo keeps its untouched original. Enhanced adds auto tone, sharpening and noise reduction as normal edits you can change or remove. True RAW isn’t possible in a web app on iPhone — Safari only gives web apps processed video frames.</p>
-      <h3 class="sec">AUTO mode</h3>
-      ${row('Auto-shoot', 'AUTO takes the photo when framing, focus and light are right', 'autoShoot')}
-      ${row('Keep all burst frames', 'AUTO shoots 4 frames and keeps the best; turn on to keep all 4', 'autoKeepAll')}
-      ${row('AUTO debug info', 'Shows the scene type, scores and why it did or didn’t shoot', 'autoDebug')}
+      <h3 class="sec">AUTO modes (People, Landscape)</h3>
+      ${row('Auto-shoot', 'Takes the photo when framing, focus and light are right', 'autoShoot')}
+      ${row('Keep all burst frames', 'Each auto shot keeps the best frame; turn on to keep every frame', 'autoKeepAll')}
+      ${row('AUTO debug info', 'Shows the mode, scores, burst check time and why it did or didn’t shoot', 'autoDebug')}
       <h3 class="sec">Saving</h3>
       ${row('Save original + edited', 'Saving to your phone starts on “Both”', 'withOriginal', store.get('withOriginal', false))}
       <div class="row"><div>Storage<small data-st>Checking…</small></div><button class="btn small" data-backup>Back up</button></div>
@@ -2002,11 +2147,12 @@ if (params.get('demo')) startCamera(); else introDone.then(() => { if (screen ==
 requestAnimationFrame(tick);
 // Status of the AI, shown in the hint pill (the box itself works either way).
 onVisionStatus(st => {
-  if (st === 'ready') { anaFrames = 0; aiMsg = { key: 'ai-ready', text: 'AI ready', ok: true, until: performance.now() + 2000 }; }
+  if (st === 'ready') { anaFrames = 0; lastSend = 0; setTimeout(() => { if (visionStatus() === 'ready' && !lowPower) warmFace(); }, 4000); // eyes model: ready before anyone needs it
+    if (isAuto()) warmModels(); else aiMsg = { key: 'ai-ready', text: 'AI ready', ok: true, until: performance.now() + 2000 }; }
   else if (st === 'failed') aiMsg = { key: 'ai-fail', text: 'AI failed — using basic mode', muted: true, until: performance.now() + 5000 };
 });
 // Test hook, only with ?demo=… (the fake camera used for automated checks).
-if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get aesPick() { return aesPick; }, get camRunning() { return camRunning; }, get heals() { return heals; }, get camStartedAt() { return camStartedAt; }, get vfFrames() { return vfFrames; }, get editor() { return editor; }, get result() { return result; }, pilot, get autoBusy() { return autoBusy; }, get lastShotId() { return lastShotId; }, get lastMoveAt() { return lastMoveAt; }, setView, fireAuto, viewForBox, openEditor, lib, show, get screen() { return screen; } };
+if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get aesPick() { return aesPick; }, get camRunning() { return camRunning; }, get heals() { return heals; }, get camStartedAt() { return camStartedAt; }, get vfFrames() { return vfFrames; }, get editor() { return editor; }, get result() { return result; }, pilot, get autoBusy() { return autoBusy; }, get lastShotId() { return lastShotId; }, get lastMoveAt() { return lastMoveAt; }, setView, fireAuto, rateBurst, liveEyes, flipCamera, get counting() { return counting; }, get decision() { return pilot.decision; }, get elev() { return elev; }, viewForBox, openEditor, lib, show, get screen() { return screen; } };
 // Prefetch the heavier modules once the camera is up (instant later, cached for offline).
 setTimeout(() => { lib().catch(() => {}); import('./editor.js').catch(() => {}); renderMod().catch(() => {}); }, 2500);
 window.__lensReady = true; // tells the safety net in index.html that the app started

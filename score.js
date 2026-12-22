@@ -14,6 +14,7 @@ export const MODES = [
   { id: 'landscape', label: 'Landscape', horizonMode: true, clutter: 1.0 },
   // internal: picked by Auto, not shown in the mode strip
   { id: 'architecture', label: 'Architecture', hidden: true, fill: 0.62, clutter: 0.5, centerOK: true },
+  { id: 'city', label: 'City', hidden: true, clutter: 0.4 }, // streets, squares, rivers with bridges: the wide view
   { id: 'pet', label: 'Pet', hidden: true, fill: 0.35, eyeY: 0.4, headroom: [0.05, 0.2], lead: 0.8, clutter: 1.0, centerOK: true },
 ];
 export const ANIMALS = new Set(['cat', 'dog', 'bird', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'teddy bear']);
@@ -59,7 +60,7 @@ export function personFromPose(lm, map) {
     box: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 },
     eye: eye.v > 0.4 ? eye : { x: (x0 + x1) / 2, y: y0 + headSize },
     headTop, headSize, feetY,
-    facing: d > 0.35 ? 1 : d < -0.35 ? -1 : 0,
+    facing: d > 0.35 ? 1 : d < -0.35 ? -1 : 0, yaw: p.nose.v > 0.5 && p.lear.v > 0.3 && p.rear.v > 0.3 ? d : null,
     joints: ['lel', 'rel', 'lw', 'rw', 'lh', 'rh', 'lk', 'rk', 'la', 'ra'].map(k => p[k]).filter(q => q.v > 0.5),
     pts: p,
     // how sure the body is real: head + shoulders seen clearly (rocks and trees can fool the pose model)
@@ -76,7 +77,7 @@ export function personFromFace(f) {
   const b = f.box, eye = f.eyes || { x: b.x + b.w / 2, y: b.y + b.h * 0.4 };
   const headTop = b.y - b.h * 0.2;
   const facing = f.nose && f.eyes ? ((f.nose.x - eye.x) / b.w > 0.12 ? 1 : (f.nose.x - eye.x) / b.w < -0.12 ? -1 : 0) : 0;
-  return { box: { x: b.x - b.w * 0.45, y: headTop, w: b.w * 1.9, h: b.h * 2.4 }, eye, headTop, headSize: b.h, feetY: null, facing, joints: [], pts: null, face: true };
+  return { box: { x: b.x - b.w * 0.45, y: headTop, w: b.w * 1.9, h: b.h * 2.4 }, eye, headTop, headSize: b.h, feetY: null, facing, yaw: f.nose && f.eyes ? ((f.nose.x - eye.x) / b.w) * 2 : null, joints: [], pts: null, face: true };
 }
 
 // Picks the subject for a mode. Returns null if nothing suitable.
@@ -100,6 +101,12 @@ export function pickSubject(mode, scene) {
   }
   const M = MODE[mode];
   if (M.horizonMode) return { mode, kind: 'landscape' };
+  if (mode === 'city') {
+    // where the lines of the street run to, or the mirror axis; else just the view
+    const st = scene.stats || {}, vp = st.vp?.s >= VP_MIN && scene.fromGridX ? { x: scene.fromGridX(st.vp.gx), y: scene.fromGridY(st.vp.gy) } : null;
+    const symmetric = (st.sym ?? 0) > 0.68 && st.symX != null;
+    return { mode, kind: 'city', vp, axis: symmetric ? scene.fromGridX(st.symX) : null, symmetric };
+  }
   if (mode === 'architecture') {
     // the building: the detailed area; centred on its mirror axis when symmetric
     const z = scene.spread || sal, st = scene.stats || {}, box = z ? z.box : { x: 0, y: 0, w: scene.A, h: 1 };
@@ -144,6 +151,12 @@ function candidates(s, scene, cropA, live) {
       for (const fy of [1 / 3, 2 / 3, 0.5]) out.push({ x: (A - w) / 2, y: hy - fy * h, w, h, k });
       continue;
     }
+    if (s.kind === 'city') {
+      if (k < 0.7) continue; // city views stay wide
+      const ax = s.axis ?? s.vp?.x ?? A / 2, xs = s.symmetric ? [ax - w / 2] : [(A - w) / 2, ax - w / 2, ax - w / 3, ax - (2 * w) / 3];
+      for (const x of xs) for (const y of [(1 - h) / 2, 0, 1 - h]) out.push({ x, y, w, h, k });
+      continue;
+    }
     let y;
     if (s.mode === 'fullbody' && s.feetY) y = (s.headTop + s.feetY) / 2 - h / 2;
     else if (M.eyeY) y = s.anchor.y - M.eyeY * h;
@@ -179,6 +192,8 @@ export function scoreCrop(c, s, scene, { live = true, prev = null } = {}) {
         parts.fg = 0.6 * Math.max(0, 1 - Math.abs(hy - want) / 0.1);
       }
     }
+  } else if (s.kind === 'city') {
+    parts.lead = s.symmetric ? 1.8 * Math.max(0, 1 - Math.abs(rx(s.axis) - 0.5) / 0.08) : s.vp ? 1.2 * leadFit(rx(s.vp.x)) : 0;
   } else {
     const ax = rx(s.anchor.x), ay = ry(s.anchor.y);
     // Rule of thirds for the anchor (eyes / centre of mass).
@@ -230,7 +245,7 @@ export function scoreCrop(c, s, scene, { live = true, prev = null } = {}) {
       for (const m of s.members) {
         const ex = rx(m.eye.x), ey = ry(m.eye.y);
         if (ex < 0.03 || ex > 0.97 || ey < 0.03 || ey > 0.97) pen += 1.5;
-        const cut = (Math.max(0, c.x - m.box.x) + Math.max(0, m.box.x + m.box.w - (c.x + c.w))) / (m.box.w || 1);
+        const cut = (Math.max(0, c.x + 0.03 * c.w - m.box.x) + Math.max(0, m.box.x + m.box.w - (c.x + 0.97 * c.w))) / (m.box.w || 1); // a little air at the sides
         pen += 2 * cut;
       }
       parts.group = -pen;
@@ -264,12 +279,16 @@ export function scoreCrop(c, s, scene, { live = true, prev = null } = {}) {
 
   if (live) {
     const out = 1 - overlap(c, { x: 0, y: 0, w: scene.A, h: 1 }) / area(c);
-    parts.reach = -1.5 * out - 0.5 * Math.abs(Math.log(c.k || 1));
+    parts.reach = -1.5 * out - (s.kind === 'city' ? 2.5 : 0.5) * Math.abs(Math.log(c.k || 1)); // city views stay wide
   }
   if (prev) parts.stable = 0.6 * iou(c, prev);
   for (const v of Object.values(parts)) sc += v;
   return { score: sc, parts };
 }
+
+// How well the point the lines run to sits in the frame: centred, or on a third.
+export const VP_MIN = 0.095;
+export const leadFit = x => Math.max(0, 1 - Math.min(Math.abs(x - 0.5), Math.abs(x - 1 / 3), Math.abs(x - 2 / 3)) / 0.12);
 
 // Mean gradient energy in thin bands just inside each crop edge, relative to
 // the frame average. >1 means the edges cut through busy detail.
@@ -315,7 +334,7 @@ export function topCrops(s, scene, aspects, n = 3) {
 // ---------- image statistics (luma grid) ----------
 // Builds a Sobel gradient map + integral image, horizon estimate and a
 // saliency box from an RGBA image. toView/fromView convert grid ↔ view units.
-export function imageStats(rgba, w, h, toGrid) {
+export function imageStats(rgba, w, h, toGrid, withPlace = false) {
   const L = new Float32Array(w * h);
   for (let i = 0, j = 0; i < L.length; i++, j += 4) L[i] = 0.2126 * rgba[j] + 0.7152 * rgba[j + 1] + 0.0722 * rgba[j + 2];
   const G = new Float32Array(w * h), GY = new Float32Array(w * h), row = new Float64Array(h);
@@ -399,10 +418,11 @@ export function imageStats(rgba, w, h, toGrid) {
       if (half < w * 0.2) continue;
       let d = 0, t = 0;
       for (let y = 1; y < h - 1; y += 2) for (let k = 1; k <= half; k += 2) { const a = G[y * w + cx - k], b = G[y * w + cx + k]; d += Math.abs(a - b); t += a + b; }
-      const v = t > 0 ? 1 - d / t - (0.25 * Math.abs(cx - w / 2)) / w : 0; // repeating windows mirror off-centre too: prefer the middle
+      const v = t > 0 ? 1 - d / t - (0.45 * Math.abs(cx - w / 2)) / w : 0; // repeating windows mirror off-centre too: prefer the middle
       if (v > sym) { sym = v; symX = cx; }
     }
   }
+  const place = withPlace ? placeStats(rgba, L, G, w, h, mean) : {};
   let top = 0, bot = 0;
   for (let y = 0; y < h / 3; y++) for (let x = 0; x < w; x++) top += L[y * w + x];
   for (let y = Math.floor((2 * h) / 3); y < h; y++) for (let x = 0; x < w; x++) bot += L[y * w + x];
@@ -410,7 +430,89 @@ export function imageStats(rgba, w, h, toGrid) {
   return {
     L, w, h, mean, boxMean, lumMean, clipMean, horizon, sal, spread,
     vert: sum > 0 ? vE / sum : 0, horz: sum > 0 ? hE / sum : 0, vTilt: vE > 0 ? (vT / vE) * (180 / Math.PI) : 0,
-    sym, symX, skyLift: (top - bot) / third / 255,
+    sym, symX, skyLift: (top - bot) / third / 255, ...place,
+  };
+}
+
+// What tells a city from nature: long straight edges (walls, window rows, roof
+// lines) against greenery and texture; open sky and how much of it is blown out;
+// the point the lines of a street, river or bridge run towards; foreground detail.
+function placeStats(rgba, L, G, w, h, mean) {
+  const thr = Math.max(12, mean * 0.8), minV = Math.max(6, Math.round(h * 0.03)), minH = Math.max(6, Math.round(w * 0.045));
+  const runV = new Uint16Array(w), prevV = new Uint16Array(w);
+  let hPrev = new Uint16Array(h + 2), hRun = new Uint16Array(h + 2);
+  let edge = 0, longV = 0, longH = 0, cL = 0, cR = 0, nL = 0, nR = 0;
+  const E = []; // slanted edges for the vanishing point: x, y, direction, strength
+  const grads = (x, y) => {
+    const i = y * w + x;
+    return [L[i - w + 1] + 2 * L[i + 1] + L[i + w + 1] - L[i - w - 1] - 2 * L[i - 1] - L[i + w - 1], L[i + w - 1] + 2 * L[i + w] + L[i + w + 1] - L[i - w - 1] - 2 * L[i - w] - L[i - w + 1]];
+  };
+  const kind = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    prevV.set(runV);
+    for (let x = 1; x < w - 1; x++) {
+      const m = G[y * w + x];
+      if (m < thr) { runV[x] = 0; continue; }
+      const [gx, gy] = grads(x, y), ax = Math.abs(gx), ay = Math.abs(gy);
+      edge += m;
+      if (ax > 3.5 * ay) {
+        runV[x] = 1 + Math.max(prevV[x], prevV[x - 1], prevV[x + 1]);
+        if (runV[x] >= minV) { longV += m; const lean = Math.atan(gy / gx) * m; if (x < w / 2) { cL += lean; nL += m; } else { cR += lean; nR += m; } }
+      } else {
+        runV[x] = 0;
+        if (ay > 4 * ax) kind[y * w + x] = 1;
+        if (ay < 7 * ax && m > 2 * thr && (x + y) % 2 === 0) E.push(x, y, -gy / m, gx / m, m);
+      }
+    }
+  }
+  for (let x = 1; x < w - 1; x++) {
+    for (let y = 1; y < h - 1; y++) {
+      if (kind[y * w + x]) { hRun[y] = 1 + Math.max(hPrev[y], hPrev[y - 1], hPrev[y + 1]); if (hRun[y] >= minH) longH += G[y * w + x]; } else hRun[y] = 0;
+    }
+    [hPrev, hRun] = [hRun, hPrev];
+  }
+  // vanishing point: which spot do most slanted edges point at?
+  let vp = null, tot = 0;
+  for (let i = 4; i < E.length; i += 5) tot += E[i];
+  if (E.length > 5 * 60 && tot > edge * 0.04) {
+    const skip = 5 * Math.max(1, Math.ceil(E.length / 5 / 1600));
+    for (let cx = 0.2; cx <= 0.81; cx += 0.06) for (let cy = 0.25; cy <= 0.76; cy += 0.06) {
+      const px = cx * w, py = cy * h;
+      const q = [0, 0, 0, 0]; let all = 0; // votes from the four corners around it
+      for (let i = 0; i < E.length; i += skip) {
+        const dx = px - E[i], dy = py - E[i + 1], d = Math.hypot(dx, dy);
+        all += E[i + 4];
+        if (d < w * 0.1) continue;
+        if (Math.abs(E[i + 2] * dy - E[i + 3] * dx) < 0.05 * d) q[(dx > 0 ? 0 : 1) + (dy > 0 ? 0 : 2)] += E[i + 4];
+      }
+      const sum = q[0] + q[1] + q[2] + q[3], sides = Math.min(q[0] + q[2], q[1] + q[3]) / (sum || 1);
+      const s = (sum / (all || 1)) * Math.min(1, sides / 0.2); // a real vanishing point has lines from both sides
+      if (!vp || s > vp.s) vp = { gx: px, gy: py, s };
+    }
+    if (vp) vp.s = Math.round(vp.s * 100) / 100;
+  }
+  let green = 0, n = 0, sky = 0, skyClip = 0, fg = 0, fgN = 0;
+  for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2) {
+    const i = y * w + x, r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
+    n++;
+    if (g >= r * 0.98 && g > b * 1.12 && g - b > 12) green++;
+    if (y < h * 0.45 && G[i] < Math.max(16, mean * 0.5) && b >= r * 0.9) { sky++; if (Math.max(r, g, b) >= 250) skyClip++; }
+    if (y > h * 0.68) { fg += G[i]; fgN++; }
+  }
+  // detail right up to the left and right edges (a row of houses, a street) or
+  // free-standing (one building); small bright spots (windows and lamps at night)
+  const m10 = Math.max(2, Math.round(w * 0.09)); let sl = 0, sr = 0, sn = 0, lights = 0;
+  for (let y = Math.round(h * 0.15); y < h * 0.7; y++) {
+    for (let x = 1; x <= m10; x++) { sl += G[y * w + x]; sr += G[y * w + w - 1 - x]; sn++; }
+    if (y % 2) continue;
+    let run = 0;
+    for (let x = 0; x < w; x++) { if (L[y * w + x] > 205) run++; else { if (run && run < w * 0.07) lights++; run = 0; } }
+  }
+  const k = 1 / (edge || 1), deg = 180 / Math.PI;
+  return {
+    longV: longV * k, longH: longH * k, green: green / n, skyOpen: sky / (n * 0.45), skyClip: skyClip / n,
+    conv: nL > 0 && nR > 0 ? (cR / nR - cL / nL) * deg : 0, // walls leaning towards each other (camera tilted up)
+    vp, sides: mean > 0 ? Math.min(sl, sr) / (sn || 1) / mean : 1, lights, fg: fgN && mean > 0 ? fg / fgN / mean : 0, edge: edge / (w * h),
   };
 }
 
@@ -432,7 +534,57 @@ export function sharpness(L, w, h, r = { x: 0, y: 0, w, h }) {
 // AI models too: then only landscape / architecture / object-by-saliency remain.
 export const SCENE_TYPES = ['person', 'couple', 'group', 'street', 'pet', 'food', 'object', 'landscape', 'architecture'];
 export const SCENE_MODE = { person: 'portrait', couple: 'group', group: 'group', street: 'street', pet: 'pet', food: 'food', object: 'food', landscape: 'landscape', architecture: 'architecture' };
-export function classifyScene(scene) {
+// The two AUTO modes. In PEOPLE only people count (a friend far away is still the
+// subject); in LANDSCAPE it's nature, a single building, or a wide city view.
+export const AUTO_TYPES = { people: ['person', 'couple', 'group'], landscape: ['landscape', 'architecture', 'city'] };
+SCENE_MODE.city = 'city';
+export function classifyFor(scene, auto) {
+  const c = classifyScene(scene, auto === 'people');
+  if (auto === 'people') {
+    const n = c.count, sc = { person: 0, couple: 0, group: 0 };
+    if (n) sc[n === 1 ? 'person' : n === 2 ? 'couple' : 'group'] = Math.round(clamp(0.6 + c.maxH, 0, 1) * 100) / 100;
+    return { type: n ? (n === 1 ? 'person' : n === 2 ? 'couple' : 'group') : 'none', conf: Math.max(...Object.values(sc)), scores: sc, count: n };
+  }
+  return { ...classifyPlace(scene), count: c.count };
+}
+export function classifyPlace(scene) {
+  const st = scene.stats || {}, sc = { landscape: 0, architecture: 0, city: 0 };
+  if (!(st.mean > 1.5)) return { type: 'none', conf: 0, scores: sc, urban: 0 }; // a blank wall, a covered lens
+  const straight = (st.longV ?? 0) + 0.45 * (st.longH ?? 0), hz = scene.horizon;
+  // long straight walls and window rows = built-up; greenery and a lone horizon = nature;
+  // in the dark, many small lights = a town
+  let urban = clamp((straight - 0.05) / 0.12, 0, 1) * (1 - 0.8 * clamp(((st.green ?? 0) - 0.2) / 0.35, 0, 1)) * clamp((st.longV ?? 0) / 0.06, 0, 1);
+  if (scene.dark) urban = Math.max(urban, clamp(((st.lights ?? 0) - 10) / 25, 0, 1));
+  // one building: a facade that mirrors itself, or walls with open space on both sides; a street running into the distance isn't
+  const vp = st.vp?.s >= VP_MIN ? clamp((st.vp.s - VP_MIN) / 0.05 + 0.5, 0, 1) : 0;
+  const facade = clamp(((st.sym ?? 0) - 0.58) / 0.13, 0, 1), free = clamp(1 - (st.sides ?? 1) / 0.6, 0, 1);
+  const single = clamp(0.15 + 0.6 * facade + 0.5 * free - 0.7 * vp, 0, 1);
+  sc.architecture = urban * single;
+  sc.city = urban * (1 - single);
+  sc.landscape = clamp(1 - urban, 0, 1) * (0.62 + 0.18 * clamp((st.skyOpen ?? 0) / 0.5, 0, 1) + 0.1 * clamp((st.green ?? 0) / 0.2, 0, 1) + (hz ? 0.1 : 0));
+  for (const k in sc) sc[k] = Math.round(sc[k] * 100) / 100;
+  const o = Object.keys(sc).sort((a, b) => sc[b] - sc[a]);
+  return { type: sc[o[0]] < 0.15 ? 'none' : o[0], conf: sc[o[0]], scores: sc, urban: Math.round(urban * 100) / 100 };
+}
+export const VEHICLES = new Set(['car', 'bus', 'truck', 'motorcycle', 'bicycle', 'train']);
+// Passers-by and cars that would spoil a view: large in the frame, or cut off at its edge.
+export function inTheWay(scene) {
+  const A = scene.A, view = { x: 0, y: 0, w: A, h: 1 };
+  const real = scene.people.filter(p => (p.sure ?? 1) > 0.6 && (!p.pts || p.confirmed || (p.nvis >= 13 && p.box.h >= 0.8 * p.box.w))).map(p => ({ box: p.box, what: 'person' }));
+  for (const o of scene.objects) if (VEHICLES.has(o.label) && o.score > 0.45) real.push({ box: o.box, what: o.label === 'person' ? 'person' : 'car' });
+  let hit = null;
+  for (const { box: b, what } of real) {
+    const seen = overlap(b, view);
+    if (seen < 0.004 * A) continue; // tiny, or outside the photo
+    const size = seen / A, cut = b.x < 0.004 || b.x + b.w > A - 0.004;
+    const why = size > 0.07 || b.h > 0.45 ? 'big' : cut && (size > 0.012 || b.h > 0.14) ? 'cut' : null;
+    if (why && (!hit || size > hit.size)) hit = { why, what, size: Math.round(size * 1000) / 1000 };
+  }
+  return hit;
+}
+
+// looking: people are expected (PEOPLE mode), so a clearly seen head and shoulders is enough.
+export function classifyScene(scene, looking = false) {
   const A = scene.A, st = scene.stats || {}, view = { x: 0, y: 0, w: A, h: 1 };
   const inView = b => overlap(b, view) / (area(b) || 1) > 0.35;
   let people = scene.people.length ? scene.people : (scene.faces || []).map(personFromFace);
@@ -441,7 +593,7 @@ export function classifyScene(scene) {
   const onAnimal = p => animals.some(o => { const c = { x: p.box.x + p.box.w / 2, y: p.box.y + p.box.h / 2 }; return c.x > o.box.x && c.x < o.box.x + o.box.w && c.y > o.box.y && c.y < o.box.y + o.box.h && overlap(p.box, o.box) / (area(p.box) || 1) > 0.5; });
   // A body from the pose model alone (no person box or face agrees) must look like one:
   // most of its points seen and not wider than tall. Ridges and rocks fail this.
-  const bodyLike = p => !p.pts || p.confirmed || (p.nvis >= 13 && p.box.h >= 0.8 * p.box.w);
+  const bodyLike = p => looking || !p.pts || p.confirmed || (p.nvis >= 13 && p.box.h >= 0.8 * p.box.w);
   people = people.filter(p => inView(p.box) && (p.sure ?? 1) > 0.6 && bodyLike(p) && !onAnimal(p));
   const maxH = people.length ? Math.max(...people.map(p => Math.min(1, p.box.h))) : 0;
   const main = people.filter(p => p.box.h > maxH * 0.45 && p.box.h > 0.06);
@@ -477,5 +629,5 @@ export function classifyScene(scene) {
   const top = sc[order[0]], second = sc[order[1]];
   const conf = top < 0.15 ? 0 : top * clamp(0.6 + (top - second) * 1.6, 0.6, 1);
   for (const k of SCENE_TYPES) sc[k] = Math.round(sc[k] * 100) / 100;
-  return { type: top < 0.15 ? 'none' : order[0], conf: Math.round(conf * 100) / 100, scores: sc, count: n };
+  return { type: top < 0.15 ? 'none' : order[0], conf: Math.round(conf * 100) / 100, scores: sc, count: n, maxH };
 }

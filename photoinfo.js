@@ -61,7 +61,7 @@ export async function showInfo(rec) {
   if (m.imported && fw * fh > W * H * 1.02 && Math.abs(fw / fh - W / H) < 0.02) { W = fw; H = fh; }
   const d = new Date(x.wall || rec.created); // EXIF: the clock time where the photo was taken
   const captured = !m.imported;
-  const source = m.source === 'pro' ? 'Pro Capture · iPhone Camera' : captured ? (m.view === 'auto' || m.scene ? 'Taken in Lens · AUTO' : m.night ? 'Taken in Lens · Night' : 'Taken in Lens') : 'Imported from Photos';
+  const source = m.source === 'pro' ? 'Pro Capture · iPhone Camera' : captured ? (m.view === 'people' ? 'Taken in Lens · AUTO People' : m.view === 'landscape' ? 'Taken in Lens · AUTO Landscape' : m.view === 'auto' || m.scene ? 'Taken in Lens · AUTO' : m.night ? 'Taken in Lens · Night' : 'Taken in Lens') : 'Imported from Photos';
 
   // camera (front/back) and lens/zoom — only from real records
   let camera = null, lensTxt = null;

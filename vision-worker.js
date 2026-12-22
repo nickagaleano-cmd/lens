@@ -20,7 +20,10 @@ const say = (log, extra) => self.postMessage({ log, ...extra });
 let ts = 0;
 const nextTs = () => (ts = Math.max(performance.now(), ts + 1));
 
-async function create(Task, file, extra) {
+// One model at a time: they share self.ModuleFactory while loading.
+let loading = Promise.resolve();
+const create = (...a) => (loading = loading.catch(() => {}).then(() => createNow(...a)));
+async function createNow(Task, file, extra) {
   // MediaPipe clears self.ModuleFactory after each task, and a module import()
   // won't re-run the loader — so put the factory back before every task.
   const loader = await import(`${BASE}vision_wasm_module_internal.js`);
@@ -46,29 +49,48 @@ async function create(Task, file, extra) {
 async function runMode(task, m) {
   if (running.get(task) !== m) { await task.setOptions({ runningMode: m }); running.set(task, m); }
 }
+async function ensureFiles() {
+  if (files) return;
+  const t0 = performance.now();
+  files = await FilesetResolver.forVisionTasks(BASE.slice(0, -1), true);
+  say(`wasm files ready in ${Math.round(performance.now() - t0)} ms · OffscreenCanvas ${typeof OffscreenCanvas !== 'undefined'}`);
+}
+// Each loader runs once; a model that fails stays null and is tried again on the next still photo.
+const once = fn => { let p = null; return () => (p ||= fn().catch(() => null).then(m => { if (!m) p = null; return m; })); };
+const loadPose = once(async () => (pose = await create(PoseLandmarker, 'pose_landmarker_lite.task', { runningMode: 'VIDEO', numPoses: 4, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5 })));
+const loadObjects = once(async () => (objects = await create(ObjectDetector, 'efficientdet_lite0.tflite', { runningMode: 'VIDEO', scoreThreshold: 0.4, maxResults: 6 })));
+// Small (230 KB) face model: finds close-up faces when the body model can't.
+const loadFaceDet = once(async () => (faceDet = await create(FaceDetector, 'blaze_face_short_range.tflite', { runningMode: 'VIDEO', minDetectionConfidence: 0.55 })));
+const loadFace = once(async () => (face = await create(FaceLandmarker, 'face_landmarker.task', { runningMode: 'IMAGE', numFaces: 6, outputFaceBlendshapes: true })));
+// The camera can start with the body model alone; the others follow in the
+// background, one by one, and live frames use whatever is there.
+async function ensureFirst() {
+  await ensureFiles();
+  if (!(await loadPose()) && !(await loadObjects())) throw new Error('No vision models could load');
+}
 async function ensureCore() {
-  if (!files) {
-    const t0 = performance.now();
-    files = await FilesetResolver.forVisionTasks(BASE.slice(0, -1), true);
-    say(`wasm files ready in ${Math.round(performance.now() - t0)} ms · OffscreenCanvas ${typeof OffscreenCanvas !== 'undefined'}`);
-  }
-  // Sequential: two GPU graphs initialising at once can starve older iPhones.
-  pose ||= await create(PoseLandmarker, 'pose_landmarker_lite.task', { runningMode: 'VIDEO', numPoses: 4, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5 }).catch(() => null);
-  objects ||= await create(ObjectDetector, 'efficientdet_lite0.tflite', { runningMode: 'VIDEO', scoreThreshold: 0.4, maxResults: 6 }).catch(() => null);
-  // Small (230 KB) face model: finds close-up faces when the body model can't.
-  faceDet ||= await create(FaceDetector, 'blaze_face_short_range.tflite', { runningMode: 'VIDEO', minDetectionConfidence: 0.55 }).catch(() => null);
-  if (!pose && !objects) throw new Error('No vision models could load');
+  await ensureFirst();
+  await loadFaceDet(); await loadObjects();
+}
+
+let restStarted = false, rest = null;
+const loadRest = () => (restStarted = true, rest ||= loadRestNow());
+async function loadRestNow() {
+  await loadFaceDet();
+  await new Promise(r => setTimeout(r, 120)); // a breath, so live frames get through in between
+  await loadObjects();
+  say('all camera models ready', { models: loaded });
 }
 
 // ---------- detection ----------
 const SKIP = new Set(['dining table', 'bed', 'couch', 'refrigerator', 'oven', 'sink', 'toilet', 'tv', 'chair', 'potted plant', 'bench']);
 let detections = 0;
-function detect(src, W, H, video, withObjects) {
+function detect(src, W, H, video, withObjects, withPose = true) {
   const t = nextTs(), t0 = performance.now();
   let lms = [], objs = [], faces = [];
-  if (pose) { try { lms = (video ? pose.detectForVideo(src, t) : pose.detect(src)).landmarks || []; } catch { /* skip */ } }
+  if (pose && withPose) { try { lms = (video ? pose.detectForVideo(src, t) : pose.detect(src)).landmarks || []; } catch { /* skip */ } }
   // Faces only matter when no body was found (close-ups), so skip otherwise.
-  if (faceDet && !lms.length) {
+  if (faceDet && withPose && !lms.length) {
     try {
       for (const d of (video ? faceDet.detectForVideo(src, t) : faceDet.detect(src)).detections || []) {
         const b = d.boundingBox, k = d.keypoints || [];
@@ -94,19 +116,35 @@ function detect(src, W, H, video, withObjects) {
   }
   const ms = performance.now() - t0;
   if (++detections <= 3 || ms > 800) say(`detect #${detections}: ${lms.length} bodies, ${faces.length} faces, ${objs.map(o => o.label).join('+') || 'no objects'} · ${Math.round(ms)} ms at ${W}×${H}`);
-  return { lms, objs, faces };
+  return { lms, objs, faces, ranObjects: !!objects && withObjects, noObjects: loaded['efficientdet_lite0.tflite'] === 'failed' };
 }
 
 // ---------- handlers ----------
 const H = {
-  async init() { await ensureCore(); return { pose: !!pose, objects: !!objects }; },
+  // Ready as soon as the body model is; the rest loads after the first live frame got its answer.
+  async init() {
+    await ensureFirst();
+    setTimeout(loadRest, 1500);
+    return { pose: !!pose, objects: !!objects };
+  },
+
+  // The eyes/smile model, loaded and run once ahead of the first auto shot.
+  async warmFace() {
+    await ensureFirst();
+    await loadRest(); // seeing everyone in the picture comes first
+    const had = !!face, t0 = performance.now();
+    if (!(await loadFace())) return { ok: false };
+    if (!had) { roiCanvas ||= new OffscreenCanvas(256, 256); roiCanvas.getContext('2d').fillRect(0, 0, 256, 256); try { face.detect(roiCanvas); } catch { /* only a warm-up */ } say(`eyes model warm in ${Math.round(performance.now() - t0)} ms`); }
+    return { ok: true };
+  },
 
   async frame(d) {
     const M = MODE[d.mode] || MODE.auto;
     const needDetect = (d.want.framing && M.framing !== false) || d.want.pose;
     if (needDetect && (pose || objects)) {
       for (const t of [pose, objects, faceDet]) if (t) await runMode(t, 'VIDEO').catch(() => {});
-      return analyzeFrame(d, (src, W, H, withObjects) => detect(src, W, H, true, withObjects));
+      if (!restStarted) setTimeout(loadRest, 120);
+      return analyzeFrame(d, (src, W, H, withObjects, withPose) => detect(src, W, H, true, withObjects, withPose));
     }
     return analyzeFrame(d);
   },
@@ -180,7 +218,7 @@ const H = {
   // Burst frames → sharpness, eyes-open and framing scores per frame.
   async bestshot({ bmps, rois = null }) {
     await ensureCore();
-    face ||= await create(FaceLandmarker, 'face_landmarker.task', { runningMode: 'IMAGE', numFaces: 6, outputFaceBlendshapes: true }).catch(() => null);
+    await loadFace();
     for (const t of [pose, objects, faceDet]) if (t) await runMode(t, 'IMAGE');
     const out = [];
     for (const bmp of bmps) {
@@ -217,6 +255,38 @@ const H = {
     return out;
   },
 
+  // AUTO's burst, step 1: sharpness of the subject in small copies of every frame.
+  // Nothing is detected again: the subject box comes from the last live frame.
+  burstfast({ bmps, box }) {
+    return bmps.map(bmp => {
+      const g = grid(bmp, Math.max(bmp.width, bmp.height)), b = box || { x: 0.06, y: 0.12, w: 0.88, h: 0.8 };
+      bmp.close();
+      const L = new Float32Array(g.w * g.h);
+      for (let i = 0, j = 0; i < L.length; i++, j += 4) L[i] = 0.2126 * g.rgba[j] + 0.7152 * g.rgba[j + 1] + 0.0722 * g.rgba[j + 2];
+      return { sharp: sharpness(L, g.w, g.h, { x: b.x * g.w, y: b.y * g.h, w: b.w * g.w, h: b.h * g.h }) };
+    });
+  },
+
+  // Eyes and smiles in ready-cut face pictures (256 px). sets[k] = the faces of frame k.
+  // → per frame { faces, eyes (the most closed eye of all), smile (average) }
+  async faces({ sets }) {
+    await loadFace();
+    return sets.map(crops => {
+      let eyes = null, smile = 0, found = 0;
+      for (const bmp of crops) {
+        try {
+          for (const b of face ? (face.detect(bmp).faceBlendshapes || []).slice(0, 1) : []) {
+            const c = Object.fromEntries(b.categories.map(k => [k.categoryName, k.score]));
+            found++; eyes = Math.min(eyes ?? 1, 1 - Math.max(c.eyeBlinkLeft ?? 0, c.eyeBlinkRight ?? 0));
+            smile += ((c.mouthSmileLeft ?? 0) + (c.mouthSmileRight ?? 0)) / 2;
+          }
+        } catch { /* no face in this one */ }
+        bmp.close();
+      }
+      return { faces: found, eyes, smile: found ? smile / found : null, of: crops.length, model: !!face };
+    });
+  },
+
   // AUTO's last check before shooting people: are everyone's eyes open?
   // rois: head areas (0–1 of the image) — small faces are cropped and enlarged
   // first, since the face model only finds faces that fill a good part of its input.
@@ -230,7 +300,7 @@ const H = {
 
   // Person segmentation → Uint8 mask (255 = person).
   async segment({ bmp }) {
-    files ||= await FilesetResolver.forVisionTasks(BASE.slice(0, -1), true);
+    await ensureFiles();
     seg ||= await create(ImageSegmenter, 'selfie_segmenter.tflite', { runningMode: 'IMAGE', outputConfidenceMasks: true, outputCategoryMask: false });
     const res = seg.segment(bmp);
     bmp.close();
@@ -247,7 +317,7 @@ const H = {
 
 let roiCanvas = null;
 async function eyesIn(bmp, rois) {
-  face ||= await create(FaceLandmarker, 'face_landmarker.task', { runningMode: 'IMAGE', numFaces: 6, outputFaceBlendshapes: true }).catch(() => null);
+  await loadFace();
   if (!face) return { faces: 0, open: null };
   const openOf = fr => (fr.faceBlendshapes || []).map(b => { const c = Object.fromEntries(b.categories.map(k => [k.categoryName, k.score])); return 1 - Math.max(c.eyeBlinkLeft ?? 0, c.eyeBlinkRight ?? 0); });
   const vals = [];
@@ -272,7 +342,7 @@ async function eyesIn(bmp, rois) {
 
 // "Cut out" a sticker: whatever is under the point (x, y in 0–1) → Uint8 alpha mask.
 H.cutout = async ({ bmp, x, y }) => {
-  files ||= await FilesetResolver.forVisionTasks(BASE.slice(0, -1), true);
+  await ensureFiles();
   // The single-file Magic Touch model runs on the "legacy" engine; the new
   // InteractiveSegmenter only accepts a two-model .task bundle.
   magic ||= await create(InteractiveSegmenterLegacy, 'magic_touch.tflite', { outputConfidenceMasks: true, outputCategoryMask: false });
@@ -290,7 +360,12 @@ H.cutout = async ({ bmp, x, y }) => {
   return { w, h, data, coverage: on / f.length };
 };
 
-self.onmessage = async ({ data }) => {
+// One job at a time. Live frames use the models in video mode and still photos in
+// image mode; interleaving the two made detections fail silently.
+let jobs = Promise.resolve();
+// Warming the eyes model only loads files, so live frames needn't wait for it.
+self.onmessage = ({ data }) => { if (data.type === 'warmFace') handle(data); else jobs = jobs.then(() => handle(data)); };
+async function handle(data) {
   const { id, type } = data;
   try {
     const result = await H[type](data);
@@ -301,4 +376,4 @@ self.onmessage = async ({ data }) => {
   } catch (e) {
     self.postMessage({ id, ok: false, error: String(e?.message || e) });
   }
-};
+}
