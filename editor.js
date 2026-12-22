@@ -8,8 +8,6 @@ import { creativeMethods, hideSnack } from './creative-ui.js';
 import { PRESETS, LIGHT, COLOR, SPLIT, GRADE_WHEELS, DETAIL, SECTION_KEYS, PORTRAIT, loadCustomPresets, saveCustomPreset, deleteCustomPreset, applyLook, presetName } from './presets.js';
 import { analyzeStill, segmentPerson, analyzeStyle } from './vision.js';
 import { STYLES, styleName, measure, recipe, applyStyle, enhancedIn, setStrength, removeStyle } from './styles.js';
-import { exportFiles } from './render.js';
-import { shareFiles } from './util.js';
 import { seedFor, loadMask, makeDerived } from './render.js';
 import { CurveEditor } from './curves.js';
 import { MaskOverlay, newMask } from './masks.js';
@@ -287,8 +285,9 @@ export class Editor {
         this._makePresetThumbs();
         toast(`Saved “${name}”`);
       });
-      item('share', 'Export edited', () => this.exportVersion('edited'));
-      item('share', 'Export original (untouched)', () => this.exportVersion('original'));
+      item('share', 'Save edited to phone', () => this.exportVersion('edited'));
+      item('share', 'Save original to phone', () => this.exportVersion('original'));
+      item('share', 'Save both to phone', () => this.exportVersion('both'));
       item('history', 'Snapshots…', () => this.snapshotsPanel());
       item('plus', 'Save as a copy', () => this.saveCopy());
       item('undo', 'Reset all edits (keep crop)', () => { const geo = this.e.geo; this.e = normalizeEdits({ geo }); this.commit('Reset all'); this.setTab(this.tab); });
@@ -872,18 +871,8 @@ export class Editor {
 
   // Export from the editor: the current edit, or the untouched original.
   async exportVersion(version) {
-    try {
-      let files;
-      if (version === 'original') {
-        const o = await getOriginal(this.rec.id);
-        const ext = (o.type || 'image/jpeg').split('/')[1].replace('jpeg', 'jpg');
-        files = [new File([o], `Lens_${this.rec.id}_original.${ext}`, { type: o.type || 'image/jpeg', lastModified: this.rec.created })];
-      } else {
-        toast('Rendering…', 60000);
-        files = await exportFiles({ ...this.rec, edits: structuredClone(this.e) }, { format: 'jpeg', size: 'full' });
-      }
-      shareFiles(files);
-    } catch { toast('Export failed — try again'); }
+    const { saveRecs } = await import('./library.js');
+    return saveRecs([{ ...this.rec, edits: structuredClone(this.e) }], { version, format: 'jpeg', size: 'full' });
   }
 
   // ---------- auto enhance ----------

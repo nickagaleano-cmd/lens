@@ -3,29 +3,29 @@
 // the first visit. VERSION is a content hash, so any change installs a clean
 // new cache and the old one is deleted. Built by tools/build-pages.mjs
 // <precache>
-const VERSION = 'lens-b659f4aa40';
+const VERSION = 'lens-93af67d7ac';
 const PRECACHE = [
-  ['./', 14407, '9a3a13bbdaea6aa4'],
+  ['./', 14436, '75e512ea86de6d06'],
   ['abrilfatface.woff2', 13128, '804040b2e060e7ed'],
   ['aesthetic-worker.js', 2028, '30f56a9c5b2e013d'],
   ['aesthetic.js', 1861, '6a6576f39d123904'],
   ['aimask.js', 4295, '3ef96f8e12e4a733'],
-  ['app.js', 109734, 'd613b36d6cc1320a'],
+  ['app.js', 110795, '211d9020aadce1c7'],
   ['archivoblack.woff2', 9792, '4eca2abdbbc1998c'],
   ['autopilot.js', 12232, '0c30d3314f8278e7'],
-  ['backup.js', 7812, 'abfb758d6e25bc87'],
+  ['backup.js', 7976, 'ece82835f6e9ff02'],
   ['bebasneue.woff2', 8596, '441b026df205d289'],
   ['blaze_face_short_range.tflite', 229746, 'b4578f35940bf5a1'],
   ['borders.js', 1378, '4cc01afb07038eca'],
-  ['camera.js', 12799, '0b4fc5b8ec6b992d'],
+  ['camera.js', 14735, 'e87129dcd0423fc3'],
   ['caveat.woff2', 51068, 'b0dcb468db618149'],
   ['creative-ui.js', 43364, '8bac210600395d1b'],
   ['creative.js', 52065, '950cf8eedbef1ff1'],
   ['curves.js', 4998, 'b93b7d50be60d049'],
-  ['db.js', 8038, '56c03f6b0304033a'],
+  ['db.js', 8666, '5427f794a3b57749'],
   ['debug.js', 2815, 'c3566bcd1c9aeea3'],
   ['diag.js', 801, '1946d66b75b8bd01'],
-  ['editor.js', 64133, 'e44d102bb64e6c75'],
+  ['editor.js', 63707, 'e5e4d8f5e6eec78d'],
   ['efficientdet_lite0.tflite', 4602795, '0720bf247bd76e65'],
   ['enhance.js', 2799, 'be60f637ec110bf7'],
   ['exif.js', 5610, 'eb1c3ec9fd0876e4'],
@@ -39,10 +39,10 @@ const PRECACHE = [
   ['icon-180.png', 2241, 'ba97fe5db851a4ac'],
   ['icon-192.png', 2506, '4f7450841e7a54f7'],
   ['icon-512.png', 9313, 'a2144aa9cca0441a'],
-  ['index.html', 14407, '9a3a13bbdaea6aa4'],
+  ['index.html', 14436, '75e512ea86de6d06'],
   ['install.js', 3834, '1bd1ec6ede426460'],
   ['level.js', 6247, '924c642962681607'],
-  ['library.js', 44382, '98c6efaf46df0c44'],
+  ['library.js', 45920, '4d51dfc0691581f4'],
   ['lobster.woff2', 17068, '91f29167fda1cb92'],
   ['lut-amber.png', 718281, 'd72f0cf76429501e'],
   ['lut-bloom.png', 777426, 'be68bf88aec054d7'],
@@ -73,7 +73,7 @@ const PRECACHE = [
   ['presets.js', 3389, '1f313133d42ee0d8'],
   ['qrcode.js', 56694, '18ae399f81182bc9'],
   ['recover.html', 13841, '6f47a94134795c28'],
-  ['render.js', 6843, '86355440a61dc604'],
+  ['render.js', 6890, '55912c8f56f384c6'],
   ['righteous.woff2', 12136, '17bb3e21ead29ad2'],
   ['scene.js', 11245, '4674e5844961189f'],
   ['score.js', 29022, '9eca1725a1a90b62'],
@@ -93,14 +93,14 @@ const PRECACHE = [
   ['splash-750x1334.png', 9042, '15537b83d09b21d5'],
   ['splash-828x1792.png', 11863, '1e52058eb830d13e'],
   ['stickers.js', 14701, 'ff905c785b039534'],
-  ['style.css', 65762, '6c075c4de4839306'],
+  ['style.css', 66062, '4f0529c4bbdf72de'],
   ['styles.js', 19397, 'd9e5d0a10fbfc3cb'],
   ['tf-backend-cpu.min.js', 132422, '4f232e90455e04cc'],
   ['tf-core.min.js', 294062, '0924438788ff7da5'],
   ['tf-tflite.min.js', 1219490, '2fb09bf069728bf4'],
   ['tflite_web_api_cc_simd.js', 78797, 'd5c71816525140d7'],
   ['tflite_web_api_cc_simd.wasm', 3689633, '40f49cc2d458ec09'],
-  ['util.js', 21683, '4945be43b97633e0'],
+  ['util.js', 23302, '87f65eef2a25c72c'],
   ['vision-worker.js', 16688, 'ee8813169e9df4a4'],
   ['vision.js', 7994, '5d8ea0aa60a273e1'],
   ['vision_bundle.mjs', 155990, 'fb0c02c296f44ce0'],
@@ -246,9 +246,11 @@ self.addEventListener('fetch', e => {
       // an app file missing from the cache: fetch it, but keep it only if it belongs to this version
       const path = new URL(req.url).pathname, base = new URL('./', location.href).pathname, own = PRECACHE.find(p => base + p[0] === path);
       if (!own) return await fetch(req);
-      const res = await fetchRetry(own[0], own[2], 2);
-      cache.put(own[0], res.clone());
-      return res;
+      try {
+        const res = await fetchRetry(own[0], own[2], 1);
+        cache.put(own[0], res.clone());
+        return res;
+      } catch { return await fetch(req); } // iOS cleared the cache and a newer version is online: use it as it is, don't store it
     } catch {
       return new Response('', { status: 504, statusText: 'Offline' });
     }

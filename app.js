@@ -45,7 +45,7 @@ if (params.get('demo')) cam.demo = new DemoSource(params.get('demo'), { still: p
 
 let F = { x: 0, y: 0, w: 1, h: 1 };   // viewfinder rect in CSS px
 let screen = 'camera';
-let camRunning = false, camStarting = null, camStartedAt = 0;
+let camRunning = false, camEver = false, camStarting = null, camStartedAt = 0;
 let softEv = 0, hwEv = 0;             // exposure bias: software (as an edit) or real (camera)
 
 // ============================================================ lazy modules
@@ -274,13 +274,17 @@ function captureRect(v) {
 // ============================================================ camera lifecycle
 async function startCamera(facing = cam.facing) {
   if (camStarting) return camStarting;
-  camStarting = (async () => {
+  const relock = cam.wbLocked && facing === cam.facing ? cam.wbTemp : null; // white balance was locked: lock it again at the same value
+  const me = (async () => {
+    await null; // so `me` is set before anything below can fail
     try {
       if (!cam.demo && !navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error('nomedia'), { name: window.isSecureContext ? 'NotFoundError' : 'InsecureError' });
       await cam.start(facing, cam.zoom < 1 && facing === 'environment' ? 'ultra' : 'wide');
       await cam.setZoom(facing === 'user' ? Math.max(1, cam.zoom) : cam.zoom);
+      if (relock) await cam.setWbLock(true, relock);
+      if (camStarting !== me) return; // stopped meanwhile
       snapBase = null; syncFrameTools();
-      camRunning = true;
+      camRunning = camEver = true;
       camStartedAt = performance.now();
       const st = cam.track?.getSettings?.() || {};
       dset('camera', `${video.videoWidth}×${video.videoHeight} video, track ${st.width || '?'}×${st.height || '?'} @${Math.round(st.frameRate || 0)} fps, ${cam.facing}/${cam.lens}`);
@@ -298,13 +302,23 @@ async function startCamera(facing = cam.facing) {
       syncDeviceControls();
       if (isStandalone()) import('./welcome.js').then(m => m.tour()).catch(() => {});
     } catch (e) {
+      if (e?.name === 'Superseded' || camStarting !== me) return; // the app was left, or a newer start took over
       camRunning = false;
       showStart(e);
     } finally {
-      camStarting = null;
+      if (camStarting === me) camStarting = null;
     }
   })();
-  return camStarting;
+  camStarting = me;
+  return me;
+}
+const camLive = () => { const t = cam.track; return camRunning && t?.readyState === 'live' && !t.muted; };
+// Back in the app (visibilitychange and pageshow can both fire): one fresh stream.
+// start() stops the old tracks, then resolution, zoom, focus, exposure and white balance are set again.
+function resumeCamera() {
+  if (screen !== 'camera' || document.hidden || camStarting || camLive()) return;
+  heals = 0; stalls = 0;
+  startCamera();
 }
 // Only show buttons that apply to this device's cameras.
 async function syncDeviceControls() {
@@ -315,7 +329,8 @@ async function syncDeviceControls() {
 }
 
 function stopCamera() {
-  cam.stop(); camRunning = false; framer.reset(); zebraMask = null; result = null;
+  cam.stop(); camStarting = null; camRunning = false; // also cancels a start that is still under way
+  framer.reset(); zebraMask = null; result = null;
   octx.clearRect(0, 0, overlay.width, overlay.height);
   $('#focus-ring').hidden = true;
 }
@@ -349,18 +364,19 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     hiddenAt = Date.now();
     if (counting) counting.cancel = true;
-    if (camRunning) stopCamera();
+    stopCamera();
     stopAesthetic();
   } else {
     // Long background stints: iOS may have reclaimed the worker's GPU contexts.
     if (Date.now() - hiddenAt > 120000) stopVision();
     checkDb(); // iOS may have dropped the photo database meanwhile
-    if (screen === 'camera') startCamera();
+    resumeCamera();
     // A Home Screen app resumes rather than reloads: check for an update now.
     navigator.serviceWorker?.getRegistration().then(r => r?.update()).catch(() => {});
   }
 });
 addEventListener('pagehide', () => stopCamera());
+addEventListener('pageshow', e => { if (e.persisted) checkDb(); if (camEver) resumeCamera(); });
 
 // Camera watchdog. iOS can end or freeze the camera stream without any page
 // event (a call, Siri, Control Centre, another app, memory pressure) and the
@@ -1894,7 +1910,7 @@ function openSettings() {
       ${row('Keep all burst frames', 'AUTO shoots 4 frames and keeps the best; turn on to keep all 4', 'autoKeepAll')}
       ${row('AUTO debug info', 'Shows the scene type, scores and why it did or didn’t shoot', 'autoDebug')}
       <h3 class="sec">Saving</h3>
-      ${row('Save original + edited', 'Exports include the untouched original too', 'withOriginal', store.get('withOriginal', false))}
+      ${row('Save original + edited', 'Saving to your phone starts on “Both”', 'withOriginal', store.get('withOriginal', false))}
       <div class="row"><div>Storage<small data-st>Checking…</small></div><button class="btn small" data-backup>Back up</button></div>
       <h3 class="sec">About</h3>
       <div class="row"><div>Version<small data-ver>Checking…</small></div></div>

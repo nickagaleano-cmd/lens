@@ -1,6 +1,6 @@
 // Library + viewer: albums, date search, sort, favourites, batch edits,
 // export options, backup/restore, crop suggestions and the burst best-shot picker.
-import { $, $$, clamp, icon, toast, hideToast, uid, esc, fmtDate, fmtBytes, decodeImage, imageDims, makeCanvas, freeCanvas, openSheet, confirmSheet, askText, shareFiles, store } from './util.js';
+import { $, $$, clamp, icon, toast, hideToast, uid, esc, fmtDate, fmtBytes, decodeImage, imageDims, makeCanvas, freeCanvas, openSheet, confirmSheet, askText, shareFiles, store, stamp } from './util.js';
 import { listPhotos, savePhoto, getOriginal, getPreview, deletePhotos, pack, unpack, kvGet, kvSet, addPhoto } from './db.js';
 import { makeDerived, exportFiles, renderPhoto, EXPORT_SIZES, previewSide } from './render.js';
 import { normalizeEdits, freshEdits, withShared, geoInfo, isNeutral } from './gl.js';
@@ -150,6 +150,7 @@ function render() {
   };
   requestAnimationFrame(() => more(FIRST));
   $('#lib-empty').hidden = view.length > 0;
+  storageLine().then(t => { $('#lib-store').textContent = photos.length ? t : ''; });
   $('#lib-empty p').textContent = photos.length ? 'Nothing matches this filter.' : 'No photos yet.';
   $('#lib-sub').textContent = `${view.length} photo${view.length === 1 ? '' : 's'}`;
   syncSelection();
@@ -261,17 +262,19 @@ async function libraryMenu() {
   });
 }
 export async function storageLine() {
+  // asks again (iOS says yes more readily once the app is on the Home Screen and in use)
+  if (!(await navigator.storage?.persisted?.().catch(() => false))) await navigator.storage?.persist?.().catch(() => {});
   try {
     const est = await navigator.storage?.estimate?.();
     const persisted = await navigator.storage?.persisted?.();
     const n = photos.length || (await listPhotos()).length;
-    return `${n} photo${n === 1 ? '' : 's'} · ${fmtBytes(est?.usage || 0)} used of ${fmtBytes(est?.quota || 0)} · ${persisted ? 'protected from cleanup' : 'not yet protected'}`;
+    return `${n} photo${n === 1 ? '' : 's'} · ${fmtBytes(est?.usage || 0)} used${est?.quota ? ` of ${fmtBytes(est.quota)}` : ''} · ${persisted ? 'protected from cleanup' : 'not yet protected'}`;
   } catch { return 'Unknown'; }
 }
 
 async function doBackup() {
   if (!photos.length) { toast('Nothing to back up yet'); return; }
-  const { exportBackup } = await import('./backup.js');
+  const bk = await import('./backup.js'), { exportBackup } = bk;
   try {
     let part = 0;
     for await (const file of exportBackup((d, t) => toast(`Packing ${d} of ${t}…`, 60000))) {
@@ -279,6 +282,7 @@ async function doBackup() {
       hideToast();
       await shareFiles([file], { title: /part\d/.test(file.name) ? `Backup part ${part} ready` : 'Backup ready', note: `${file.name} · ${fmtBytes(file.size)}. Choose “Save to Files” and keep it somewhere safe (iCloud Drive works).` });
     }
+    if (bk.skippedPhotos) toast(`${bk.skippedPhotos} photo${bk.skippedPhotos > 1 ? 's' : ''} couldn’t be read and ${bk.skippedPhotos > 1 ? 'aren’t' : 'isn’t'} in this backup. Try Photo recovery`, 5000);
   } catch (e) { toast('Backup failed: ' + e.message, 4000); }
 }
 async function restoreBackup(files, input) {
@@ -445,51 +449,62 @@ async function batchSheet(recs) {
 // ============================================================ export options
 function exportSheet(recs) {
   if (!recs.length) return;
-  const opts = { format: store.get('exFormat', 'jpeg'), size: store.get('exSize', 'full'), version: 'edited' };
-  if (opts.size === 'ig') opts.size = 'post';
-  if (!EXPORT_SIZES.some(x => x.id === opts.size)) opts.size = 'full';
-  // a photo edited for one Instagram size exports at that size by default
-  const sized = recs.length === 1 ? recs[0].edits?.size?.id : null;
-  if (sized && EXPORT_SIZES.some(x => x.id === sized)) opts.size = sized;
-  const slides = recs.find(r => r.edits?.size?.id === 'carousel')?.edits.size.n;
+  // Always starts at full size: a remembered small size would quietly make every later save blurry.
+  const opts = { format: store.get('exFormat', 'jpeg'), size: 'full', version: store.get('withOriginal', false) ? 'both' : 'edited' };
+  const slides = recs.find(r => r.edits?.size?.id === 'carousel')?.edits.size.n, n = recs.length;
   openSheet((s, close) => {
-    s.innerHTML = `<h2>Export ${recs.length > 1 ? recs.length + ' photos' : 'photo'}</h2>
-      <p>Edits, frames, stickers and text are applied. Choose “Save Image” for Photos, or Instagram in the share sheet.${slides ? ` Carousel: you’ll get ${slides} slides to post together, in order.` : ''} Instagram sizes are exact (1080 px wide) so Instagram doesn’t resize them.</p>
+    s.innerHTML = `<h2>Save ${n > 1 ? n + ' photos' : 'photo'}</h2>
+      <p>${/iP(hone|ad|od)/.test(navigator.userAgent) ? 'In the share sheet choose “Save Image” to put it in Apple Photos.' : 'Choose where to save in the share sheet.'} Your copy stays in Lens.${slides ? ` Carousel: you’ll get ${slides} slides to post together, in order.` : ''}</p>
       <div class="opt-row wrap" data-v></div><div class="opt-row wrap" data-f></div><div class="opt-row wrap" data-s></div>
-      <p class="tool-note" data-vnote hidden>Original: the untouched file, exactly as captured or imported (camera data kept). Size and format don’t apply.</p>
-      <div class="btns"><button class="btn primary" data-go>Export</button><button class="btn" data-x>Cancel</button></div>`;
+      <p class="tool-note" data-vnote></p>
+      <div class="btns"><button class="btn primary" data-go>Save</button><button class="btn" data-x>Cancel</button></div>`;
+    const sync = () => {
+      const orig = opts.version === 'original';
+      $('[data-f]', s).hidden = $('[data-s]', s).hidden = orig;
+      $('[data-vnote]', s).textContent = orig ? 'The untouched file, exactly as captured or imported, with its camera data.'
+        : (opts.size === 'full' ? 'Full resolution, with your edits, frames, stickers and text.' : 'A smaller copy. Choose Full size for the sharpest photo.') + (opts.version === 'both' ? ' The untouched original is saved too.' : '');
+    };
     const group = (sel, items, key) => {
       const row = $(sel, s);
-      const draw = () => { row.replaceChildren(...items.map(([id, label]) => { const b = document.createElement('button'); b.className = 'opt' + (opts[key] === id ? ' on' : ''); b.textContent = label; b.onclick = () => { opts[key] = id; draw(); }; return b; })); };
+      const draw = () => { row.replaceChildren(...items.map(([id, label]) => { const b = document.createElement('button'); b.className = 'opt' + (opts[key] === id ? ' on' : ''); b.textContent = label; b.onclick = () => { opts[key] = id; draw(); sync(); }; return b; })); };
       draw();
     };
-    const syncV = () => { const orig = opts.version === 'original'; $('[data-vnote]', s).hidden = !orig; $('[data-f]', s).hidden = $('[data-s]', s).hidden = orig; };
-    group('[data-v]', [['edited', 'Edited'], ['original', 'Original']], 'version');
-    $('[data-v]', s).addEventListener('click', () => requestAnimationFrame(syncV));
+    group('[data-v]', [['edited', 'Edited'], ['original', 'Original'], ['both', 'Both']], 'version');
     group('[data-f]', [['jpeg', 'JPEG · best quality'], ['png', 'PNG · lossless']], 'format');
     group('[data-s]', EXPORT_SIZES.map(x => [x.id, x.name]), 'size');
+    sync();
     $('[data-x]', s).onclick = () => close();
-    $('[data-go]', s).onclick = async () => {
-      close();
-      store.set('exFormat', opts.format); store.set('exSize', opts.size);
-      const files = [];
-      try {
-        const withOriginal = store.get('withOriginal', false);
-        let n = 0;
-        for (const r of recs) {
-          if (opts.version === 'original') { const f = await originalFile(r); if (f) files.push(f); continue; }
-          toast(recs.length > 1 ? `Rendering ${++n} of ${recs.length}…` : 'Rendering…', 60000);
-          files.push(...(await exportFiles(r, opts)));
-          // Settings › "Save original + edited": the untouched original goes along too
-          if (withOriginal) {
-            const o = await getOriginal(r.id);
-            if (o) files.push(new File([o], `lens-${r.id}-original.${(o.type || 'image/jpeg').split('/')[1].replace('jpeg', 'jpg')}`, { type: o.type || 'image/jpeg' }));
-          }
-        }
-      } catch { toast('Export failed — try a smaller size'); return; }
-      shareFiles(files);
-    };
+    $('[data-go]', s).onclick = () => { close(); store.set('exFormat', opts.format); saveRecs(recs, opts); };
   });
+}
+
+// The files for one photo. Both = original + edited (just the one file if it has no edits).
+export async function filesFor(r, { version = 'edited', format = 'jpeg', size = 'full' } = {}) {
+  const orig = version === 'edited' ? null : await originalFile(r);
+  if (version === 'original' || (version === 'both' && orig && size === 'full' && isNeutral(r.edits))) return orig ? [orig] : [];
+  const edited = await exportFiles(r, { format, size });
+  return orig ? [orig, ...edited] : edited;
+}
+// Phones can't hand over dozens of full-size photos at once, so batches go out
+// in groups. Stops at the first group that wasn't saved, and says so.
+export async function saveRecs(recs, opts) {
+  const n = recs.length;
+  let i = 0, saved = 0, bad = 0;
+  while (i < n) {
+    const files = [], from = i, badBefore = bad;
+    let bytes = 0;
+    while (i < n && (i === from || (files.length < 10 && bytes < 80e6))) {
+      toast(n > 1 ? `Preparing ${i + 1} of ${n}…` : 'Preparing…', 60000);
+      try { const fs = await filesFor(recs[i], opts); if (!fs.length) bad++; for (const f of fs) { files.push(f); bytes += f.size; } } catch { bad++; }
+      i++;
+    }
+    if (!files.length) continue;
+    const ok = await shareFiles(files, { title: n > 1 && (from || i < n) ? `Photos ${from + 1}–${i} of ${n}` : 'Ready to save', doneText: n > 1 ? `Done: ${saved + i - from - (bad - badBefore)} of ${n}. Copies stay in Lens` : undefined });
+    if (!ok) { if (saved) toast(`Stopped: ${saved} of ${n} saved. All are still in Lens`, 3500); return false; }
+    saved += i - from - (bad - badBefore);
+  }
+  if (bad) toast(saved ? `${saved} saved, ${bad} couldn’t be prepared` : 'Couldn’t prepare the photo. Try Original, or a smaller size', 4000);
+  return saved > 0;
 }
 
 // The untouched original file (never re-encoded).
@@ -497,7 +512,7 @@ export async function originalFile(r) {
   const o = await getOriginal(r.id);
   if (!o) return null;
   const ext = (o.type || 'image/jpeg').split('/')[1].replace('jpeg', 'jpg');
-  return new File([o], `Lens_${r.id}_original.${ext}`, { type: o.type || 'image/jpeg', lastModified: r.created });
+  return new File([o], `Lens_${stamp(r.created)}_original.${ext}`, { type: o.type || 'image/jpeg', lastModified: r.created });
 }
 
 // ============================================================ viewer
@@ -532,6 +547,7 @@ async function openViewer(i) {
 // The stored preview shows at once; then something sharp enough for this screen
 // replaces it: the original itself when the photo has no edits, or a fresh
 // screen-size render for older photos whose preview was made at 1600 px.
+const remade = new Set();
 async function sharpen(rec) {
   try {
     let blob;
@@ -539,7 +555,9 @@ async function sharpen(rec) {
     else {
       const img = $('#vw-img');
       await img.decode().catch(() => {});
-      if (Math.max(img.naturalWidth, img.naturalHeight) >= previewSide() * 0.9 || cur()?.id !== rec.id) return;
+      // big enough for this screen (or as big as this crop gets)? Else render it again from the original.
+      if (Math.max(img.naturalWidth, img.naturalHeight) >= previewSide() * 0.9 || remade.has(rec.id) || cur()?.id !== rec.id) return;
+      remade.add(rec.id);
       await regenerate(rec);
       blob = await getPreview(rec.id);
     }

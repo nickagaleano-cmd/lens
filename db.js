@@ -74,28 +74,32 @@ export function unpack(p) {
 
 // rec: { id, created, w, h, meta, edits, fav, albums, thumb:{buf,type}, suggest? }
 export async function addPhoto(rec, original, preview, mask = null) {
-  const [o, p, m] = await Promise.all([pack(original), pack(preview), mask ? pack(mask) : null]);
-  return run(db => {
+  const [p, m] = await Promise.all([pack(preview), mask ? pack(mask) : null]);
+  return store(rec, original, p, m);
+}
+// Full-resolution originals are stored as a Blob, then read back. Some iOS
+// versions fail to store or return a Blob; the same bytes then go in as an
+// ArrayBuffer, the way older photos are stored. Both kinds are read by unpack().
+async function store(rec, original, p, m) {
+  const type = original.type || 'image/jpeg';
+  const write = o => run(db => {
     const t = db.transaction(['photos', ...IMG_STORES], 'readwrite');
     t.objectStore('photos').put(rec);
     t.objectStore('originals').put(o, rec.id);
-    t.objectStore('previews').put(p, rec.id);
+    if (p) t.objectStore('previews').put(p, rec.id);
     if (m) t.objectStore('masks').put(m, rec.id);
     return done(t);
   });
+  try {
+    await write({ blob: new Blob([original], { type }), type });
+    const back = await getOriginal(rec.id);
+    if (back?.size === original.size && (await back.slice(-32).arrayBuffer()).byteLength === Math.min(32, back.size)) return;
+  } catch (e) { if (e?.name === 'QuotaExceededError') throw e; }
+  await write(await pack(original));
 }
 
 // Restore path (backup import): raw packed objects, no re-encoding.
-export async function putRaw(rec, { original, preview, mask }) {
-  return run(db => {
-    const t = db.transaction(['photos', ...IMG_STORES], 'readwrite');
-    t.objectStore('photos').put(rec);
-    t.objectStore('originals').put(original, rec.id);
-    if (preview) t.objectStore('previews').put(preview, rec.id);
-    if (mask) t.objectStore('masks').put(mask, rec.id);
-    return done(t);
-  });
-}
+export const putRaw = (rec, { original, preview, mask }) => store(rec, unpack(original), preview, mask);
 
 export async function savePhoto(rec, preview) {
   const p = preview ? await pack(preview) : null;
@@ -131,7 +135,7 @@ export async function listPhotos() {
 }
 // Just the newest photo (for the camera's thumbnail) without loading the rest.
 export const latestPhoto = () => run(db => new Promise((res, rej) => {
-  const r = db.transaction('photos').objectStore('photos').index('created').openCursor(null, 'prev');
+  const r = db.transaction('photos').objectStore('photos').index('created').openCursor(IDBKeyRange.upperBound(8.64e15), 'prev'); // real dates only
   r.onsuccess = () => res(r.result?.value || null);
   r.onerror = () => rej(r.error);
 }));
@@ -140,7 +144,10 @@ const getFrom = (store, id) => run(db => req(db.transaction(store).objectStore(s
 export const getOriginal = async id => unpack(await getFrom('originals', id));
 export const getPreview = async id => unpack(await getFrom('previews', id));
 export const getMask = async id => unpack(await getFrom('masks', id));
-export const getRaw = (store, id) => getFrom(store, id);
+export async function getRaw(name, id) { // always { buf, type }, however it is stored
+  const v = await getFrom(name, id);
+  return !v || v.buf ? v : { buf: await unpack(v).arrayBuffer(), type: v.type || 'image/jpeg' };
+}
 
 export async function putMask(id, blob) {
   const m = await pack(blob);

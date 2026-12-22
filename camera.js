@@ -22,6 +22,8 @@ export class Camera {
     this.demo = null;            // DemoSource for testing without a camera
     this.maxRes = true;          // ask for the highest resolution the camera allows
     this._zoomBusy = false; this._zoomNext = null;
+    this._gen = 0;               // goes up with every start and stop, so an overtaken start gives up
+    this._best = {};             // highest resolution seen per camera, re-applied after coming back
   }
 
   get mirrored() { return this.facing === 'user'; }
@@ -36,18 +38,37 @@ export class Camera {
   get hasHwExposure() { const e = this.caps.exposureCompensation; return !!(e && e.max > e.min); }
   get hasWbLock() { return !!this.caps.whiteBalanceMode?.some(m => m === 'manual' || m === 'single-shot'); }
 
+  // Leaving the app while the camera is still starting used to leave a stream
+  // nobody stops, which iOS then freezes. Now the overtaken start is thrown away.
+  _check(gen, stream) {
+    if (gen === this._gen) return;
+    stream?.getTracks().forEach(t => t.stop());
+    throw Object.assign(new Error('superseded'), { name: 'Superseded' });
+  }
   async start(facing = this.facing, lens = 'wide') {
     this.stop();
+    const gen = this._gen;
     this.facing = facing;
     let stream;
     if (this.demo) {
       stream = await this.demo.stream();
+      this._check(gen);
       lens = 'wide';
     } else {
       const video = this.maxRes ? { width: { ideal: 4032 }, height: { ideal: 3024 }, frameRate: { ideal: 30 } } : { width: { ideal: 1920 }, height: { ideal: 1440 }, frameRate: { ideal: 30 } };
       if (lens === 'ultra' && this.ultraId) video.deviceId = { exact: this.ultraId };
       else video.facingMode = { ideal: facing };
-      stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+      // Right after coming back, iOS can still be handing the camera over: try again briefly.
+      for (let i = 0; ; i++) {
+        try { stream = await navigator.mediaDevices.getUserMedia({ video, audio: false }); break; }
+        catch (e) {
+          this._check(gen);
+          if (i >= 2 || !['NotReadableError', 'AbortError', 'InvalidStateError'].includes(e.name)) throw e;
+          await new Promise(r => setTimeout(r, 300 + i * 500));
+          this._check(gen);
+        }
+      }
+      this._check(gen, stream);
     }
     this.stream = stream;
     this.lens = lens;
@@ -64,19 +85,32 @@ export class Camera {
       this.video.addEventListener('resize', on);
       setTimeout(res, 4000);
     });
+    this._check(gen, stream);
     if (!this.demo && this.maxRes) await this._raiseResolution();
+    if (!this.demo) await this._continuous();
+    this._check(gen, stream);
     if (!this.demo && facing === 'environment' && this.ultraId === null) await this._findLenses();
   }
 
   // Max resolution: if the camera says it can stream larger frames than it
   // gave us, ask for its maximum (same shape). Kept only if it really grew.
   async _raiseResolution() {
-    const cw = this.caps.width?.max, ch = this.caps.height?.max, st = this.track?.getSettings?.() || {};
-    if (!cw || !ch || !st.width || cw * ch <= st.width * st.height * 1.05) return;
+    const key = this.facing + this.lens, best = this._best[key] || {}, st = this.track?.getSettings?.() || {};
+    const cw = this.caps.width?.max || best.w, ch = this.caps.height?.max || best.h;
+    const keep = () => { const s = this.track?.getSettings?.() || {}; if (s.width * s.height > (best.w * best.h || 0)) this._best[key] = { w: s.width, h: s.height }; };
+    if (!cw || !ch || !st.width || cw * ch <= st.width * st.height * 1.05) { keep(); return; }
     try {
       await this.track.applyConstraints({ width: { ideal: cw }, height: { ideal: ch }, frameRate: { ideal: 30 } });
       await new Promise(r => setTimeout(r, 350));
+      keep();
     } catch { /* keeps the resolution it had */ }
+  }
+  // A fresh stream can start with the focus where it last was: ask for
+  // continuous focus and exposure where the camera offers them.
+  async _continuous() {
+    const adv = {};
+    for (const k of ['focusMode', 'exposureMode', 'whiteBalanceMode']) if (this.caps[k]?.includes?.('continuous')) adv[k] = 'continuous';
+    if (Object.keys(adv).length) await this.track.applyConstraints({ advanced: [adv] }).catch(() => {});
   }
 
   // The real numbers the camera reports for the current frame (getSettings).
@@ -102,6 +136,7 @@ export class Camera {
   }
 
   stop() {
+    this._gen++;
     this.demo?.stop();
     this.stream?.getTracks().forEach(t => t.stop());
     this.stream = null; this.track = null;
@@ -176,11 +211,12 @@ export class Camera {
   }
 
   // Locks white balance at the current colour temperature where supported.
-  async setWbLock(on) {
+  async setWbLock(on, keep = null) {
     if (!this.hasWbLock) return false;
     const modes = this.caps.whiteBalanceMode;
     const adv = on ? { whiteBalanceMode: modes.includes('manual') ? 'manual' : 'single-shot' } : { whiteBalanceMode: 'continuous' };
-    const temp = this.track.getSettings?.().colorTemperature;
+    const temp = keep || this.track.getSettings?.().colorTemperature;
+    this.wbTemp = on ? temp : null;
     if (on && temp && this.caps.colorTemperature) adv.colorTemperature = temp;
     try { await this.track.applyConstraints({ advanced: [adv] }); this.wbLocked = on; return true; } catch { return false; }
   }

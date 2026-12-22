@@ -72,7 +72,7 @@ export async function loadMask(id) {
   return b ? decodeImage(b) : null;
 }
 
-export async function makeThumb(canvas, size = 320) {
+export async function makeThumb(canvas, size = 480) { // grid only; sharp in a third of a 3× screen
   const c = makeCanvas(size, size), g = c.getContext('2d');
   const s = Math.max(size / canvas.width, size / canvas.height);
   g.imageSmoothingQuality = 'high';

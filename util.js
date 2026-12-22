@@ -245,31 +245,52 @@ export const stamp = (ms = Date.now()) => {
 // Hands files to the iOS share sheet (Save Image / Save to Files / Instagram);
 // falls back to downloads on desktop. If rendering took long enough that iOS
 // no longer counts the tap as a gesture, asks for one more tap.
-export async function shareFiles(files, { title = 'Ready to share', note = '' } = {}) {
+// 'done': the share sheet reported completion. 'downloaded': handed to the
+// browser's downloads. false: closed, cancelled or failed. Nothing is ever
+// announced as saved before the share sheet has finished.
+async function tryShare(files) {
+  try { await navigator.share({ files }); return 'done'; }
+  catch (e) { return e.name === 'AbortError' ? 'cancelled' : e.name === 'NotAllowedError' || e.name === 'InvalidStateError' ? 'gesture' : 'failed'; }
+}
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+export async function shareFiles(list, { title = 'Ready to save', note = '', doneText = 'Done. Your copy stays in Lens' } = {}) {
+  // two shots from the same second would share a name and replace each other
+  const names = new Map(), files = list.map(f => {
+    const n = (names.get(f.name) || 0) + 1; names.set(f.name, n);
+    return n === 1 ? f : new File([f], f.name.replace(/(\.\w+)$/, `_${n}$1`), { type: f.type, lastModified: f.lastModified });
+  });
   if (navigator.canShare?.({ files })) {
-    try { await navigator.share({ files }); hideToast(); return true; }
-    catch (e) {
-      if (e.name === 'AbortError') { hideToast(); return false; }
-      if (e.name !== 'NotAllowedError') { toast('Sharing failed'); return false; }
-    }
+    let r = await tryShare(files);
     hideToast();
-    return openSheet((s, close) => {
-      s.innerHTML = `<h2></h2><p></p><div class="btns"><button class="btn primary">Share</button><button class="btn">Cancel</button></div>`;
-      s.querySelector('h2').textContent = title;
-      s.querySelector('p').textContent = note || `${files.length} file${files.length > 1 ? 's' : ''} ready. Choose “Save Image” for Photos or “Save to Files”.`;
-      const [go, cancel] = s.querySelectorAll('button');
-      go.onclick = () => { close(true); navigator.share({ files }).catch(() => {}); };
-      cancel.onclick = () => close(false);
-    });
+    if (r === 'gesture') { // preparing took longer than the tap lasts: one more tap opens the share sheet
+      r = (await openSheet((s, close) => {
+        s.innerHTML = `<h2></h2><p></p><div class="btns"><button class="btn primary"></button><button class="btn">Cancel</button></div>`;
+        s.querySelector('h2').textContent = title;
+        const [go, cancel] = s.querySelectorAll('button'), p = s.querySelector('p');
+        p.textContent = note || `${files.length} file${files.length > 1 ? 's' : ''} ready. ${isIOS ? `Choose “Save ${files.length > 1 ? files.length + ' Images' : 'Image'}” to put ${files.length > 1 ? 'them' : 'it'} in Apple Photos.` : 'Choose where to save.'}`;
+        go.textContent = 'Save';
+        go.onclick = async () => {
+          go.disabled = true;
+          const x = await tryShare(files);
+          go.disabled = false;
+          if (x === 'gesture') p.textContent = 'The phone didn’t open the share sheet. Tap Save once more.'; else close(x);
+        };
+        cancel.onclick = () => close('cancelled');
+      })) || 'cancelled';
+    }
+    if (r === 'done') { toast(doneText, 2200); return 'done'; }
+    if (r === 'cancelled') { toast('Not saved. The photo is still in Lens', 2200); return false; }
+    if (isIOS) { toast('Sharing failed. The photo is still in Lens; try again', 3000); return false; }
   }
-  for (const f of files) {
+  for (const [i, f] of files.entries()) {
+    if (i) await sleep(350); // browsers drop downloads that start all at once
     const a = document.createElement('a');
     a.href = URL.createObjectURL(f); a.download = f.name;
     document.body.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   }
-  toast(files.length > 1 ? `Downloaded ${files.length} files` : 'Downloaded');
-  return true;
+  toast(files.length > 1 ? `Download started: ${files.length} files` : 'Download started');
+  return 'downloaded';
 }
 
 // ---- synthesized shutter sound (no audio files) ----

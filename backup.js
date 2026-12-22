@@ -45,6 +45,7 @@ class ZipWriter {
 const ext = t => (t === 'image/png' ? 'png' : t === 'image/heic' ? 'heic' : 'jpg');
 
 // Yields File objects, one per part. onProgress(done, total).
+export let skippedPhotos = 0;
 export async function* exportBackup(onProgress) {
   const photos = await listPhotos();
   const albums = await kvGet('albums', []), presets = await kvGet('presets', []);
@@ -56,9 +57,10 @@ export async function* exportBackup(onProgress) {
     const name = `Lens-backup-${day}${part > 1 || !last ? `-part${part}` : ''}.zip`;
     return new File([zip.blob()], name, { type: 'application/zip' });
   };
+  skippedPhotos = 0;
   for (const rec of photos) {
-    const [o, p, m] = await Promise.all([getRaw('originals', rec.id), getRaw('previews', rec.id), getRaw('masks', rec.id)]);
-    if (!o) continue;
+    const [o, p, m] = await Promise.all([getRaw('originals', rec.id), getRaw('previews', rec.id), getRaw('masks', rec.id)].map(p => p.catch(() => null)));
+    if (!o || rec.broken) { skippedPhotos++; continue; } // one unreadable photo doesn't stop the backup
     const size = o.buf.byteLength + (p?.buf.byteLength || 0) + (m?.buf.byteLength || 0);
     if (zip.count && zip.size + size > PART_BYTES) { yield await finish(false); zip = new ZipWriter(); manifest = []; part++; }
     const when = new Date(rec.created), base = `${stamp(rec.created)}_${rec.id}`;
