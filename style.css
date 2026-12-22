@@ -803,3 +803,13 @@ img, svg, video, canvas { -webkit-user-drag: none; }
 .seg-pick { display: inline-flex; padding: 3px; border-radius: 10px; background: rgba(255, 255, 255, .08); }
 .seg-pick button { padding: 6px 12px; border-radius: 8px; font-size: 13px; font-weight: 600; color: rgba(255, 255, 255, .7); }
 .seg-pick button.on { background: rgba(255, 255, 255, .9); color: #111; }
+
+/* ---------- photo access: placeholders + recovery ---------- */
+#stuck { position: fixed; left: 16px; right: 16px; bottom: calc(env(safe-area-inset-bottom) + 24px); z-index: 90; padding: 16px; border-radius: 14px; background: #ffcf33; color: #111; font-weight: 700; text-align: center; text-decoration: none; }
+#stuck[hidden], #vw-bad[hidden] { display: none; }
+a.btn { text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }
+.cell.broken img { visibility: hidden; }
+.cell.broken::before { content: "Can’t preview"; position: absolute; inset: 0; display: grid; place-items: center; font-size: 12px; color: var(--muted); }
+.lib-problem { grid-column: 1 / -1; padding: 60px 24px; display: flex; flex-direction: column; gap: 12px; align-items: center; text-align: center; }
+.lib-problem small { color: var(--muted); }
+#vw-bad { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; text-align: center; color: var(--muted); }

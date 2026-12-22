@@ -11,7 +11,7 @@ import { AutoPilot, sceneName, GOOD } from './autopilot.js';
 import { Level } from './level.js';
 import { diag, dlog, dset } from './diag.js';
 import { installDebugTaps } from './debug.js';
-import { listPhotos, getOriginal, addPhoto, savePhoto, putMask, pack, unpack, deletePhotos } from './db.js';
+import { latestPhoto, checkDb, getOriginal, addPhoto, savePhoto, putMask, pack, unpack, deletePhotos } from './db.js';
 
 // ============================================================ settings (remembered)
 const RATIOS = { '3:4': 3 / 4, '1:1': 1, '4:5': 4 / 5, '9:16': 9 / 16, '16:9': 16 / 9 };
@@ -52,7 +52,16 @@ let softEv = 0, hwEv = 0;             // exposure bias: software (as an edit) or
 let libMod = null, editor = null;
 const api = { show, openEditor, refreshThumb, screen: () => screen };
 // Memoise the promise (not the module) so a prefetch racing a tap can't init twice.
-const lib = () => (libMod ||= import('./library.js').then(m => { m.initLibrary(api); return m; }));
+// A failure is not remembered: the next tap tries again.
+const lib = () => (libMod ||= import('./library.js').then(m => { m.initLibrary(api); return m; }).catch(e => { libMod = null; throw e; }));
+// The one way into the library (thumbnail, menu, start screen, settings). It
+// doesn't need the camera or the AI; if its code can't load, the stand-alone
+// recovery page shows the photos instead.
+const openLib = () => withSpinner((async () => {
+  let L;
+  try { L = await lib(); } catch (e) { dlog('error', 'library failed to load', e); window.__lensFail('library'); return; }
+  await L.openLibrary();
+})());
 const renderMod = () => import('./render.js');
 const glMod = () => import('./gl.js');
 const sceneMod = () => import('./scene.js');
@@ -332,7 +341,7 @@ function showStart(e) {
   $('#start').hidden = false;
 }
 $('#start-btn').onclick = () => { primeAudio(); enableMotion(); startCamera(); };
-$('#start-lib').onclick = async () => (await lib()).openLibrary();
+$('#start-lib').onclick = openLib;
 
 // Backgrounding: release the camera immediately, cancel timers, resume cleanly.
 let hiddenAt = 0;
@@ -345,6 +354,7 @@ document.addEventListener('visibilitychange', () => {
   } else {
     // Long background stints: iOS may have reclaimed the worker's GPU contexts.
     if (Date.now() - hiddenAt > 120000) stopVision();
+    checkDb(); // iOS may have dropped the photo database meanwhile
     if (screen === 'camera') startCamera();
     // A Home Screen app resumes rather than reloads: check for an update now.
     navigator.serviceWorker?.getRegistration().then(r => r?.update()).catch(() => {});
@@ -521,6 +531,7 @@ function syncChips() {
   $('#c-pose').innerHTML = icon('pose');
   $('#c-pose').classList.toggle('on', !!S.pose || !$('#pose-picker').hidden);
   $('#c-more').innerHTML = icon('more');
+  $('#c-lib').innerHTML = icon('album');
   $('#c-pro').innerHTML = icon('pro') + '<span class="sub">PRO</span>';
   const sh = $('#shutter');
   sh.classList.toggle('burst', S.burst && S.mode !== 'night');
@@ -558,6 +569,7 @@ $('#c-pose').onclick = () => {
   if (!p.hidden) initVision();
 };
 $('#c-more').onclick = () => openSettings();
+$('#c-lib').onclick = openLib;
 // Pro Capture: the iPhone's own Camera app (full sensor resolution, Apple's
 // processing, real EXIF) through the file picker; the photo comes straight back
 // into Lens. Lens's camera is released first so the system camera can use it.
@@ -1825,7 +1837,7 @@ function setThumb(blob) {
   t.classList.remove('pop'); void t.offsetWidth; t.classList.add('pop');
 }
 async function refreshThumb() {
-  try { const list = await listPhotos(); setThumb(list[0] ? unpack(list[0].thumb) : null); } catch { /* no db */ }
+  try { setThumb(unpack((await latestPhoto())?.thumb)); } catch (e) { dlog('error', 'thumbnail', e); } // the button still opens the library
 }
 
 async function flipCamera() {
@@ -1836,11 +1848,7 @@ async function flipCamera() {
   await startCamera(cam.facing === 'user' ? 'environment' : 'user');
 }
 $('#flip').onclick = flipCamera;
-$('#thumb').onclick = () => withSpinner((async () => {
-  const [list, L] = await Promise.all([listPhotos(), lib()]);
-  if (!list.length) return L.openLibrary();
-  return L.openViewerFor(list[0]);
-})());
+$('#thumb').onclick = openLib;
 
 // ============================================================ navigation
 function show(name) {
@@ -1866,6 +1874,9 @@ function openSettings() {
     const row = (label, sub, key, on = S[key]) => `<div class="row"><div>${label}<small>${sub}</small></div><button class="toggle ${on ? 'on' : ''}" data-k="${key}" role="switch" aria-checked="${!!on}" aria-label="${label}"></button></div>`;
     s.innerHTML = `<h2>Settings</h2>
       <div class="privacy">${icon('lock')}<p><b>Photos never leave your phone.</b> No accounts, no tracking, no ads. After the first open, Lens never uses the internet.</p></div>
+      <h3 class="sec">Photos</h3>
+      <div class="row"><div>My library<small>All photos stored in Lens</small></div><button class="btn small" data-lib>Open</button></div>
+      <div class="row"><div>Photo recovery<small>A simple page that lists and saves every photo, even if the app has a problem</small></div><a class="btn small" href="recover.html">Open</a></div>
       <h3 class="sec">Camera</h3>
       ${row('Framing guide', 'The yellow box that suggests the best shot', 'guide')}
       <div class="row"><div>Grid<small data-grid></small></div><button class="btn small" data-grid-btn>Change</button></div>
@@ -1915,6 +1926,7 @@ function openSettings() {
       if ((k === 'hist' || k === 'zebra') && v) initVision();
     }));
     $('[data-close]', s).onclick = () => close();
+    $('[data-lib]', s).onclick = () => { close(); openLib(); };
     $('[data-pro]', s).onclick = () => { close(); proCapture(); };
     const procSub = { natural: 'Natural — no app processing, just what the camera saw', enhanced: 'Enhanced — auto tone, sharpening, noise reduction' };
     const syncProc = () => { $$('[data-proc] button', s).forEach(b => b.classList.toggle('on', b.dataset.v === S.processing)); $('[data-proc-sub]', s).textContent = procSub[S.processing]; };
@@ -1973,4 +1985,6 @@ onVisionStatus(st => {
 // Test hook, only with ?demo=… (the fake camera used for automated checks).
 if (params.get('demo')) window.__lens = { framer, cam, S, get F() { return F; }, captureRect, snapToFrame, unsnap, get snapped() { return !!snapBase; }, viewState, get lastFastAt() { return lastFastAt; }, get aesPick() { return aesPick; }, get camRunning() { return camRunning; }, get heals() { return heals; }, get camStartedAt() { return camStartedAt; }, get vfFrames() { return vfFrames; }, get editor() { return editor; }, get result() { return result; }, pilot, get autoBusy() { return autoBusy; }, get lastShotId() { return lastShotId; }, get lastMoveAt() { return lastMoveAt; }, setView, fireAuto, viewForBox, openEditor, lib, show, get screen() { return screen; } };
 // Prefetch the heavier modules once the camera is up (instant later, cached for offline).
-setTimeout(() => { lib(); import('./editor.js'); renderMod(); }, 2500);
+setTimeout(() => { lib().catch(() => {}); import('./editor.js').catch(() => {}); renderMod().catch(() => {}); }, 2500);
+window.__lensReady = true; // tells the safety net in index.html that the app started
+try { if (sessionStorage.getItem('lens:open') === 'library') { sessionStorage.removeItem('lens:open'); openLib(); } } catch { /* private mode */ }

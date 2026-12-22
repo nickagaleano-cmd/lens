@@ -3,14 +3,14 @@
 // the first visit. VERSION is a content hash, so any change installs a clean
 // new cache and the old one is deleted. Built by tools/build-pages.mjs
 // <precache>
-const VERSION = 'lens-ee983753a4';
+const VERSION = 'lens-b659f4aa40';
 const PRECACHE = [
-  ['./', 12352, 'cd42b6f523c0cf06'],
+  ['./', 14407, '9a3a13bbdaea6aa4'],
   ['abrilfatface.woff2', 13128, '804040b2e060e7ed'],
   ['aesthetic-worker.js', 2028, '30f56a9c5b2e013d'],
   ['aesthetic.js', 1861, '6a6576f39d123904'],
   ['aimask.js', 4295, '3ef96f8e12e4a733'],
-  ['app.js', 108538, '540b549cfe1d207c'],
+  ['app.js', 109734, 'd613b36d6cc1320a'],
   ['archivoblack.woff2', 9792, '4eca2abdbbc1998c'],
   ['autopilot.js', 12232, '0c30d3314f8278e7'],
   ['backup.js', 7812, 'abfb758d6e25bc87'],
@@ -22,7 +22,7 @@ const PRECACHE = [
   ['creative-ui.js', 43364, '8bac210600395d1b'],
   ['creative.js', 52065, '950cf8eedbef1ff1'],
   ['curves.js', 4998, 'b93b7d50be60d049'],
-  ['db.js', 4598, '0c9a4c691030159c'],
+  ['db.js', 8038, '56c03f6b0304033a'],
   ['debug.js', 2815, 'c3566bcd1c9aeea3'],
   ['diag.js', 801, '1946d66b75b8bd01'],
   ['editor.js', 64133, 'e44d102bb64e6c75'],
@@ -39,10 +39,10 @@ const PRECACHE = [
   ['icon-180.png', 2241, 'ba97fe5db851a4ac'],
   ['icon-192.png', 2506, '4f7450841e7a54f7'],
   ['icon-512.png', 9313, 'a2144aa9cca0441a'],
-  ['index.html', 12352, 'cd42b6f523c0cf06'],
+  ['index.html', 14407, '9a3a13bbdaea6aa4'],
   ['install.js', 3834, '1bd1ec6ede426460'],
   ['level.js', 6247, '924c642962681607'],
-  ['library.js', 42837, '34a02e058bdeba20'],
+  ['library.js', 44382, '98c6efaf46df0c44'],
   ['lobster.woff2', 17068, '91f29167fda1cb92'],
   ['lut-amber.png', 718281, 'd72f0cf76429501e'],
   ['lut-bloom.png', 777426, 'be68bf88aec054d7'],
@@ -72,6 +72,7 @@ const PRECACHE = [
   ['poses.js', 3775, '91f15ec5bc2556e7'],
   ['presets.js', 3389, '1f313133d42ee0d8'],
   ['qrcode.js', 56694, '18ae399f81182bc9'],
+  ['recover.html', 13841, '6f47a94134795c28'],
   ['render.js', 6843, '86355440a61dc604'],
   ['righteous.woff2', 12136, '17bb3e21ead29ad2'],
   ['scene.js', 11245, '4674e5844961189f'],
@@ -92,7 +93,7 @@ const PRECACHE = [
   ['splash-750x1334.png', 9042, '15537b83d09b21d5'],
   ['splash-828x1792.png', 11863, '1e52058eb830d13e'],
   ['stickers.js', 14701, 'ff905c785b039534'],
-  ['style.css', 64726, 'c8454163525de8ef'],
+  ['style.css', 65762, '6c075c4de4839306'],
   ['styles.js', 19397, 'd9e5d0a10fbfc3cb'],
   ['tf-backend-cpu.min.js', 132422, '4f232e90455e04cc'],
   ['tf-core.min.js', 294062, '0924438788ff7da5'],
@@ -117,12 +118,20 @@ async function report(msg) {
 }
 
 // A phone on mobile data drops the odd request; one hiccup shouldn't sink the whole download.
-async function fetchRetry(url, tries = 4) {
+// Every download is checked against its content hash. Hosting can serve one file
+// from an older version for some minutes after an update; storing such a mix once
+// broke the library for good ("Importing binding name … is not found"). A wrong
+// file is asked for again under a unique address; if it stays wrong, the update
+// is dropped and the version that works stays.
+async function fetchRetry(url, hash, tries = 4) {
   for (let i = 1; ; i++) {
     try {
-      const res = await fetch(new Request(url, { cache: 'reload' }));
-      if (res.ok) return res;
-      if (i >= tries) throw new Error(`${url}: ${res.status}`);
+      const ask = i === 1 ? url : `${url}${url.includes('?') ? '&' : '?'}v=${hash}-${i}`;
+      const res = await fetch(new Request(ask, { cache: 'reload' }));
+      if (!res.ok) throw new Error(`${url}: ${res.status}`);
+      const buf = await res.arrayBuffer();
+      if (hash && (await shortHash(buf)) !== hash) throw new Error(`${url}: not this version`);
+      return stored(buf, res.headers);
     } catch (err) {
       if (i >= tries) throw err;
     }
@@ -134,6 +143,9 @@ async function fetchRetry(url, tries = 4) {
 // content hash, so an update downloads only what changed (KBs, not ~49 MB) and
 // finishes before iOS suspends a closed Home Screen app.
 const shortHash = async buf => [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))].slice(0, 8).map(b => b.toString(16).padStart(2, '0')).join('');
+// 'no-cache': Safari must ask this worker each time instead of reusing a copy it
+// kept in memory from the previous version.
+const stored = (buf, from) => { const h = new Headers(from); h.set('Cache-Control', 'no-cache'); return new Response(buf, { status: 200, statusText: 'OK', headers: h }); };
 async function fromOldCache(url, hash) {
   if (!hash) return null;
   for (const k of await caches.keys()) {
@@ -141,7 +153,7 @@ async function fromOldCache(url, hash) {
     const old = await (await caches.open(k)).match(url);
     if (!old) continue;
     const buf = await old.arrayBuffer();
-    if ((await shortHash(buf)) === hash) return new Response(buf, { status: 200, statusText: 'OK', headers: old.headers });
+    if ((await shortHash(buf)) === hash) return stored(buf, old.headers);
   }
   return null;
 }
@@ -155,11 +167,12 @@ self.addEventListener('install', e => {
     await Promise.all(Array.from({ length: 4 }, async () => {
       while (queue.length) {
         const [url, size, hash] = queue.shift();
-        await cache.put(url, (await fromOldCache(url, hash).catch(() => null)) || (await fetchRetry(url)));
+        await cache.put(url, (await fromOldCache(url, hash).catch(() => null)) || (await fetchRetry(url, hash)));
         bytes += size;
         if (Date.now() - last > 250 || !queue.length) { last = Date.now(); report({ type: 'progress', bytes, total: TOTAL, version: VERSION }); }
       }
     }));
+    if (await oldIsMixed()) await self.skipWaiting(); // the running version can't work: don't wait for it
     // A first install activates at once. An update waits until the app says so
     // (on a fresh launch, or when you tap "Update available"), so a running page
     // never mixes files from two versions.
@@ -168,11 +181,42 @@ self.addEventListener('install', e => {
 
 self.addEventListener('activate', e => {
   e.waitUntil((async () => {
-    for (const k of await caches.keys()) if (k !== VERSION) await caches.delete(k);
+    const wasMixed = await oldIsMixed();
+    for (const k of await caches.keys()) if (k !== VERSION) await caches.delete(k); // old app files only; photos live in IndexedDB
     await self.clients.claim();
+    // a page whose app code never started can't reload itself
+    if (wasMixed) for (const c of await self.clients.matchAll({ type: 'window' })) c.navigate(c.url).catch(() => {});
     await report(await cacheStatus());
   })());
 });
+
+// Version ee983753a4 went out without the hash check above. If this phone holds a
+// mixed copy of it, its app can't fix itself, so this update takes over directly.
+const EE98 = { 'aesthetic-worker.js': '30f56a9c5b2e013d', 'aesthetic.js': '6a6576f39d123904', 'aimask.js': '3ef96f8e12e4a733', 'app.js': '540b549cfe1d207c', 'autopilot.js': '0c30d3314f8278e7', 'backup.js': 'abfb758d6e25bc87', 'borders.js': '4cc01afb07038eca', 'camera.js': '0b4fc5b8ec6b992d', 'creative-ui.js': '8bac210600395d1b', 'creative.js': '950cf8eedbef1ff1', 'curves.js': 'b93b7d50be60d049', 'db.js': '0c9a4c691030159c', 'debug.js': 'c3566bcd1c9aeea3', 'diag.js': '1946d66b75b8bd01', 'editor.js': 'e44d102bb64e6c75', 'enhance.js': 'be60f637ec110bf7', 'exif.js': 'eb1c3ec9fd0876e4', 'first-launch.js': '861cfbb6f5a73042', 'fonts.js': '6617a89accac2943', 'frames.js': 'a889a6a8065168d2', 'framing.js': 'a862b98371ccc149', 'gl.js': '60697c53ecced3cd', 'index.html': 'cd42b6f523c0cf06', 'install.js': '1bd1ec6ede426460', 'level.js': '924c642962681607', 'library.js': '34a02e058bdeba20', 'masks.js': 'b23d8a04ced72ab5', 'night.js': '2d2993a0f4ef1aff', 'photoinfo.js': '8297c112b7ba28e9', 'poses.js': '91f15ec5bc2556e7', 'presets.js': '1f313133d42ee0d8', 'render.js': '86355440a61dc604', 'scene.js': '4674e5844961189f', 'score.js': '9eca1725a1a90b62', 'stickers.js': 'ff905c785b039534', 'styles.js': 'd9e5d0a10fbfc3cb', 'util.js': '4945be43b97633e0', 'vision-worker.js': 'ee8813169e9df4a4', 'vision.js': '5d8ea0aa60a273e1', 'welcome.js': 'f868b21f52427c2e' };
+async function oldIsMixed() {
+  try {
+    if (!(await caches.has('lens-ee983753a4'))) return false;
+    const old = await caches.open('lens-ee983753a4');
+    for (const [f, h] of Object.entries(EE98)) {
+      const r = await old.match(f);
+      if (!r || (await shortHash(await r.arrayBuffer())) !== h) return true;
+    }
+  } catch { /* can't tell: update the normal way */ }
+  return false;
+}
+
+// "Repair app" (recovery page): re-checks every stored app file and downloads
+// the wrong or missing ones again. Photos are in IndexedDB and never touched.
+async function repair() {
+  const cache = await caches.open(VERSION);
+  let fixed = 0, failed = 0;
+  for (const [url, , hash] of PRECACHE) {
+    const hit = await cache.match(url);
+    if (hit && (await shortHash(await hit.arrayBuffer())) === hash) continue;
+    try { await cache.put(url, await fetchRetry(url, hash, 2)); fixed++; } catch { failed++; }
+  }
+  return { type: 'repaired', version: VERSION, fixed, failed };
+}
 
 async function cacheStatus() {
   const cache = await caches.open(VERSION);
@@ -181,9 +225,10 @@ async function cacheStatus() {
   return { type: 'status', version: VERSION, complete: have.every(Boolean), files: URLS.length, bytes, total: TOTAL };
 }
 
-self.addEventListener('message', async e => {
+self.addEventListener("message", async e => {
   if (e.data?.type === 'skipWaiting') { self.skipWaiting(); return; }
   if (e.data?.type === 'status') e.source?.postMessage(await cacheStatus());
+  if (e.data?.type === 'repair') { const src = e.source; e.waitUntil(repair().then(r => src?.postMessage(r))); }
 });
 
 self.addEventListener('fetch', e => {
@@ -191,12 +236,18 @@ self.addEventListener('fetch', e => {
   if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
   e.respondWith((async () => {
     const cache = await caches.open(VERSION);
-    if (req.mode === 'navigate') return (await cache.match('index.html')) || fetch(req);
+    if (req.mode === 'navigate') {
+      const page = /recover(\.html)?$/.test(new URL(req.url).pathname) ? 'recover.html' : 'index.html';
+      return (await cache.match(page)) || fetch(req);
+    }
     const hit = await cache.match(req, { ignoreSearch: true });
     if (hit) return hit;
     try {
-      const res = await fetch(req);
-      if (res.ok && res.type === 'basic') cache.put(req, res.clone());
+      // an app file missing from the cache: fetch it, but keep it only if it belongs to this version
+      const path = new URL(req.url).pathname, base = new URL('./', location.href).pathname, own = PRECACHE.find(p => base + p[0] === path);
+      if (!own) return await fetch(req);
+      const res = await fetchRetry(own[0], own[2], 2);
+      cache.put(own[0], res.clone());
       return res;
     } catch {
       return new Response('', { status: 504, statusText: 'Offline' });

@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Lens — my photos</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; background: #000; color: #fff; font: 16px/1.4 -apple-system, system-ui, sans-serif; padding: calc(env(safe-area-inset-top) + 14px) 14px calc(env(safe-area-inset-bottom) + 170px); }
+  h1 { font-size: 26px; margin: 0 0 4px; } p { color: #a8a8ae; margin: 6px 0 12px; } b { color: #fff; }
+  button, a.btn { font-family: inherit; font-size: 16px; font-weight: 600; line-height: 1.2; min-height: 44px; border: 0; border-radius: 12px; padding: 10px 14px; background: #2a2a2e; color: #fff; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }
+  button:disabled { opacity: .45; } button:active, a.btn:active { opacity: .7; }
+  .primary { background: #ffcf33; color: #111; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 12px; }
+  .seg { display: flex; background: #1c1c1e; border-radius: 12px; padding: 3px; margin: 0 0 14px; } .seg button { flex: 1; background: none; color: #a8a8ae; min-height: 44px; } .seg .on { background: #3a3a3e; color: #fff; }
+  #list { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 10px; }
+  .p { background: #151517; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
+  .p .im { aspect-ratio: 1; background: #1c1c1e center/cover no-repeat; display: grid; place-items: center; color: #a8a8ae; font-size: 12px; text-align: center; padding: 6px; }
+  .p small { padding: 6px 8px 0; color: #a8a8ae; font-size: 11px; } .p button { margin: 6px; min-height: 44px; }
+  .p.ok button { background: #1f3d27; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; padding: 12px 14px calc(env(safe-area-inset-bottom) + 12px); background: rgba(12, 12, 14, .96); border-top: 1px solid #2a2a2e; }
+  #bar button { width: 100%; min-height: 52px; font-size: 17px; } #msg { min-height: 22px; margin: 0 0 8px; font-size: 14px; color: #d8d8dc; text-align: center; }
+</style>
+</head>
+<body>
+<!-- Lens recovery page. Stands alone on purpose: no app code, no libraries. It only
+     READS the photo database (never creates, upgrades, changes or deletes it). -->
+<h1>My photos</h1>
+<p id="why">Every photo stored in Lens on this phone. This page only reads them; nothing is changed or deleted.</p>
+<div class="row"><a class="btn" href="./">Open Lens</a><button id="fix">Repair app</button><button id="again">Reload list</button></div>
+<div class="seg" id="ver"><button data-v="original" class="on">Original</button><button data-v="edited">Edited</button></div>
+<div id="list"></div>
+<div id="bar"><div id="msg" role="status">Looking for your photos…</div><button id="all" class="primary" disabled>Save all</button></div>
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var say = function (t) { $('msg').textContent = t; };
+  var why = new URLSearchParams(location.search).get('why');
+  if (why) $('why').innerHTML = '<b>' + (why === 'library' ? 'The library couldn’t open' : 'Lens couldn’t start') + ', but your photos are here.</b> You can save them now. “Repair app” fixes the app’s own files and never touches photos.';
+
+  var db = null, items = [], version = 'original', next = 0, ready = null, busy = false;
+  var BATCH = 10, BATCH_BYTES = 60e6;
+
+  // No version number: opens the database exactly as it is. If there is none, the request is cancelled so nothing gets created.
+  function openOnce(ms) {
+    return new Promise(function (ok, no) {
+      var t = setTimeout(function () { no(new Error('no answer from storage')); }, ms), none = false;
+      var r = indexedDB.open('lens');
+      r.onupgradeneeded = function () { none = true; r.transaction.abort(); };
+      r.onsuccess = function () { clearTimeout(t); var d = r.result; d.onversionchange = function () { d.close(); db = null; }; d.onclose = function () { db = null; }; ok(d); };
+      r.onerror = function () { clearTimeout(t); if (none) { ok(null); } else no(r.error || new Error('storage error')); };
+    });
+  }
+  async function open() {
+    if (db) return db;
+    for (var i = 0; ; i++) {
+      try { db = await openOnce(4000 + i * 4000); return db; }
+      catch (e) { if (i >= 3) throw e; await new Promise(function (r) { setTimeout(r, 400); }); }
+    }
+  }
+  async function ask(store, fn) {
+    for (var i = 0; ; i++) {
+      try {
+        var d = await open();
+        if (!d || !d.objectStoreNames.contains(store)) return null;
+        return await new Promise(function (ok, no) { var q = fn(d.transaction(store).objectStore(store)); q.onsuccess = function () { ok(q.result); }; q.onerror = function (ev) { ev.preventDefault(); no(q.error); }; });
+      } catch (e) { if (i >= 1) throw e; try { if (db) db.close(); } catch (x) {} db = null; }
+    }
+  }
+  var get = function (store, id) { return ask(store, function (s) { return s.get(id); }).catch(function () { return null; }); };
+  var blobOf = function (p) { if (!p) return null; if (p instanceof Blob) return p; if (p.blob instanceof Blob) return p.blob; return p.buf && p.buf.byteLength ? new Blob([p.buf], { type: p.type || 'image/jpeg' }) : null; };
+  var timeOf = function (id) { var t = parseInt(String(id).slice(0, -6), 36); return t > 1e12 && t < 1e13 ? t : 0; };
+
+  async function load() {
+    items = []; next = 0; ready = null; $('list').textContent = ''; $('all').disabled = true; say('Looking for your photos…');
+    var ids = [], seen = {}, failed = 0;
+    // also finds photos whose library entry is damaged but whose picture is still there
+    for (var s of ['photos', 'originals', 'previews']) {
+      try { var k = (await ask(s, function (st) { return st.getAllKeys(); })) || []; k.forEach(function (id) { if (!seen[id]) { seen[id] = 1; ids.push(id); } }); }
+      catch (e) { failed++; }
+    }
+    if (!ids.length) { say(failed ? 'Storage didn’t answer. Close Lens fully, open it again, then tap “Reload list”.' : 'No photos are stored here. If you use Lens from the Home Screen, open this page inside that app: Safari keeps separate storage.'); return; }
+    for (var i = 0; i < ids.length; i++) {
+      var rec = (await get('photos', ids[i])) || {}, it = { id: ids[i], when: rec.created || timeOf(ids[i]), w: rec.w, h: rec.h, thumb: null };
+      try { it.thumb = blobOf(rec.thumb); } catch (e) {}
+      items.push(it);
+      if (i % 25 === 24) { say('Found ' + (i + 1) + ' of ' + ids.length + '…'); await new Promise(function (r) { setTimeout(r, 0); }); }
+    }
+    items.sort(function (a, b) { return b.when - a.when; });
+    for (var j = 0; j < items.length; j++) { try { card(items[j]); } catch (e) {} if (j % 30 === 29) await new Promise(function (r) { setTimeout(r, 0); }); }
+    window.__recover = { count: items.length };
+    say(items.length + (items.length === 1 ? ' photo' : ' photos') + ' found'); label();
+  }
+  function card(it) {
+    var c = document.createElement('div'), im = document.createElement('div'), sm = document.createElement('small'), b = document.createElement('button');
+    c.className = 'p'; im.className = 'im'; it.el = c;
+    if (it.thumb) { var u = URL.createObjectURL(it.thumb), t = new Image(); t.onload = function () { im.style.backgroundImage = 'url(' + u + ')'; }; t.onerror = function () { fallback(it, im); }; t.src = u; } else fallback(it, im);
+    sm.textContent = (it.when ? new Date(it.when).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'No date') + (it.w ? ' · ' + it.w + '×' + it.h : '');
+    b.textContent = 'Save';
+    b.onclick = async function () {
+      if (busy) return; busy = true; b.disabled = true;
+      try { var f = await fileOf(it); if (!f) { say('That photo’s file can’t be read.'); return; } if (await give([f])) c.classList.add('ok'); }
+      finally { busy = false; b.disabled = false; }
+    };
+    c.append(im, sm, b); $('list').append(c);
+  }
+  async function fallback(it, im) {
+    var b = blobOf(await get('previews', it.id));
+    if (b) im.style.backgroundImage = 'url(' + URL.createObjectURL(b) + ')'; else im.textContent = 'No preview — try Save';
+  }
+  async function fileOf(it) {
+    var order = version === 'edited' ? ['previews', 'originals'] : ['originals', 'previews'];
+    for (var s of order) {
+      var b = blobOf(await get(s, it.id));
+      if (b && b.size) { var type = b.type || 'image/jpeg', ext = (type.split('/')[1] || 'jpg').replace('jpeg', 'jpg'); return new File([b], 'Lens_' + it.id + (s === 'previews' ? '_edited' : '') + '.' + ext, { type: type, lastModified: it.when || Date.now() }); }
+    }
+    return null;
+  }
+  // true = the share sheet reported completion. The copy in Lens always stays.
+  async function give(files) {
+    if (navigator.canShare && navigator.canShare({ files: files })) {
+      try { await navigator.share({ files: files }); say('Done. Your copy in Lens is kept.'); return true; }
+      catch (e) {
+        if (e.name === 'AbortError') say('Not saved — the share sheet was closed.');
+        else if (e.name === 'NotAllowedError') { say('Ready — tap once more.'); return null; }
+        else say('Sharing failed: ' + e.message);
+        return false;
+      }
+    }
+    files.forEach(function (f, i) { setTimeout(function () { var a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name; document.body.append(a); a.click(); a.remove(); setTimeout(function () { URL.revokeObjectURL(a.href); }, 60000); }, i * 350); });
+    say('Download started: ' + files.length + (files.length === 1 ? ' file' : ' files') + '. Check your Downloads.');
+    return true;
+  }
+  // A phone can't hand over hundreds of large photos at once, so "Save all" goes in groups.
+  async function gather() {
+    var files = [], from = next, i = next, bytes = 0, skipped = 0;
+    while (i < items.length && files.length < BATCH && bytes < BATCH_BYTES) { var f = await fileOf(items[i]); if (f) { files.push(f); bytes += f.size; } else skipped++; i++; }
+    return { files: files, from: from, to: i, version: version, skipped: skipped };
+  }
+  function label() {
+    var n = items.length, b = $('all');
+    if (next >= n) { b.textContent = 'All ' + n + ' done — save again'; b.disabled = !n; return; }
+    b.disabled = false;
+    b.textContent = n <= BATCH ? 'Save all (' + n + ')' : next === 0 ? 'Save all — first ' + Math.min(BATCH, n) + ' of ' + n : 'Save next — ' + (next + 1) + ' to ' + Math.min(n, next + BATCH) + ' of ' + n;
+  }
+  $('all').onclick = async function () {
+    if (busy) return; busy = true;
+    if (next >= items.length) { next = 0; ready = null; }
+    try {
+      if (!ready || ready.from !== next || ready.version !== version) { say('Getting photos ready…'); ready = await gather(); }
+      var g = ready, ok = g.files.length ? await give(g.files) : true;
+      if (ok) {
+        for (var i = g.from; i < g.to; i++) if (items[i].el) items[i].el.classList.add('ok');
+        next = g.to; ready = null; label();
+        if (g.skipped) say(g.skipped + ' photo(s) in this group couldn’t be read and were skipped.');
+        if (next < items.length) ready = await gather(); // the next tap opens the share sheet at once
+      }
+    } catch (e) { say('Something went wrong: ' + e.message); }
+    finally { busy = false; }
+  };
+  $('ver').onclick = function (ev) { var b = ev.target.closest('button'); if (!b) return; version = b.dataset.v; ready = null; next = 0; [].forEach.call(this.children, function (x) { x.classList.toggle('on', x === b); }); label(); say(version === 'edited' ? 'Edited: your edited look, at screen size. Full-size edits come from Lens › Save.' : 'Original: the full-quality file.'); };
+  $('again').onclick = function () { load().catch(fail); };
+  $('fix').onclick = async function () {
+    var b = this; b.disabled = true;
+    try {
+      if (!('serviceWorker' in navigator)) throw new Error('not available in this browser');
+      say('Checking the app’s files…');
+      var reg = await navigator.serviceWorker.register('sw.js');
+      await reg.update().catch(function () {});
+      var w = reg.installing || reg.waiting;
+      if (w) { // a newer version: let it finish, then switch to it
+        say('Downloading the latest version…');
+        await new Promise(function (ok) { var go = function () { if (w.state === 'installed') w.postMessage({ type: 'skipWaiting' }); if (w.state === 'activated' || w.state === 'redundant') ok(); }; w.addEventListener('statechange', go); go(); setTimeout(ok, 90000); });
+      }
+      var a = reg.active;
+      if (!a) throw new Error('the app isn’t downloaded yet — connect to the internet');
+      var r = await new Promise(function (ok, no) { navigator.serviceWorker.addEventListener('message', function (e) { if (e.data && e.data.type === 'repaired') ok(e.data); }); if (navigator.serviceWorker.startMessages) navigator.serviceWorker.startMessages(); a.postMessage({ type: 'repair' }); setTimeout(function () { no(new Error('no answer — connect to the internet and try again')); }, 60000); });
+      say(r.failed ? r.failed + ' file(s) still need the internet. Connect and tap Repair again.' : 'App files are fine' + (r.fixed ? ' (' + r.fixed + ' repaired)' : '') + '. Tap “Open Lens”.');
+    } catch (e) { say('Couldn’t repair: ' + e.message); }
+    b.disabled = false;
+  };
+  var fail = function (e) { say('Couldn’t read storage (' + (e && e.message) + '). Close Lens fully, open it again and tap “Reload list”.'); };
+  load().catch(fail);
+})();
+</script>
+</body>
+</html>

@@ -62,7 +62,7 @@ export function initLibrary(api) {
 // ============================================================ data
 export async function reload() {
   photos = (await listPhotos()).map(p => ({ albums: [], ...p }));
-  albums = await kvGet('albums', []);
+  albums = await kvGet('albums', []).catch(() => albums);
   // forget URLs of deleted photos
   const ids = new Set(photos.map(p => p.id));
   for (const [id, t] of thumbUrls) if (!ids.has(id)) { URL.revokeObjectURL(t.url); thumbUrls.delete(id); }
@@ -95,9 +95,18 @@ function filtered() {
 const selectedRecs = () => photos.filter(p => selected.has(p.id));
 
 export async function openLibrary() {
-  await reload();
-  render();
+  // the screen opens first, so a storage problem shows a message instead of nothing
   app.show('library');
+  try { await reload(); render(); } catch (e) { libraryProblem(e); }
+}
+function libraryProblem(e) {
+  const box = document.createElement('div');
+  box.className = 'lib-problem';
+  box.innerHTML = `<p><b>Your photos are still on this phone</b>, but storage didn’t answer.</p><small></small><button class="btn primary">Try again</button><a class="btn" href="recover.html?why=library">Open photo recovery</a>`;
+  $('small', box).textContent = e?.message || '';
+  $('button', box).onclick = () => openLibrary();
+  $('#lib-empty').hidden = true;
+  $('#lib-grid').replaceChildren(box);
 }
 
 // ============================================================ grid
@@ -107,7 +116,8 @@ function render() {
   const grid = $('#lib-grid');
   let frag = document.createDocumentFragment();
   let lastMonth = '';
-  const cell = (p, i) => {
+  const cell = (p, i) => { try { cellFor(p, i); } catch { cellFor({ id: p.id, created: p.created, broken: true }, i); } }; // one odd photo never stops the rest
+  const cellFor = (p, i) => {
     if (sort === 'new' || sort === 'old') {
       const m = new Date(p.created).toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
       if (m !== lastMonth) { lastMonth = m; const h = document.createElement('h3'); h.className = 'month'; h.textContent = m; frag.append(h); }
@@ -115,10 +125,11 @@ function render() {
     const c = document.createElement('button');
     c.className = 'cell' + (selected.has(p.id) ? ' sel' : '');
     c.setAttribute('aria-label', `Photo from ${fmtDate(p.created)}`);
-    const u = thumbUrlFor(p);
+    const u = p.broken ? '' : thumbUrlFor(p);
     const badges = (p.fav ? icon('heart') : '') + (p.smart?.applied ? icon('cropSmart') : '') + (p.suggest?.crop || p.suggest?.straighten != null ? icon('auto') : '') + (p.meta?.night ? icon('moon') : '');
     c.innerHTML = `<img alt="" loading="lazy" decoding="async"><span class="tick"></span>${badges ? `<span class="badge">${badges}</span>` : ''}`;
-    if (u) c.firstElementChild.src = u;
+    c.firstElementChild.onerror = () => c.classList.add('broken');
+    if (u) c.firstElementChild.src = u; else c.classList.add('broken');
     c.onclick = () => {
       if (selecting) { selected.has(p.id) ? selected.delete(p.id) : selected.add(p.id); c.classList.toggle('sel'); syncSelection(); }
       else openViewer(i);
@@ -241,6 +252,7 @@ async function libraryMenu() {
     const menu = $('.menu', s);
     const item = (ic, label, fn) => { const b = document.createElement('button'); b.className = 'menu-row'; b.innerHTML = `${icon(ic)}<span>${label}</span>`; b.onclick = () => { close(); fn(); }; menu.append(b); };
     item('box', 'Back up library (.zip)', doBackup);
+    item('album', 'Photo recovery page', () => { location.href = 'recover.html'; });
     item('upload', 'Restore from backup', () => $('#backup-in').click());
     item('star', 'Find best photos', findBestPhotos);
     item('auto', 'Find better crops', rescoreAll);
@@ -502,13 +514,20 @@ async function openViewer(i) {
   const rec = view[vIndex];
   if (!rec) { app.show('library'); return; }
   previewing = false;
-  const blob = await getPreview(rec.id);
+  try { syncViewer(); } catch { /* odd details never block the photo */ }
+  if (app.screen() !== 'viewer') app.show('viewer');
+  // preview first, else the original file; if neither can be read, say so
+  let blob = await getPreview(rec.id).catch(() => null);
+  if (!blob) blob = await getOriginal(rec.id).catch(() => null);
+  if (cur()?.id !== rec.id) return;
   if (vUrl) URL.revokeObjectURL(vUrl);
   vUrl = blob ? URL.createObjectURL(blob) : '';
-  $('#vw-img').src = vUrl;
-  syncViewer();
-  if (app.screen() !== 'viewer') app.show('viewer');
-  sharpen(rec);
+  const img = $('#vw-img');
+  $('#vw-bad').hidden = !!blob;
+  img.onerror = () => { if (cur()?.id === rec.id && img.getAttribute('src')) $('#vw-bad').hidden = false; };
+  img.onload = () => { $('#vw-bad').hidden = true; };
+  if (vUrl) img.src = vUrl; else img.removeAttribute('src');
+  if (!rec.broken) sharpen(rec);
 }
 // The stored preview shows at once; then something sharp enough for this screen
 // replaces it: the original itself when the photo has no edits, or a fresh

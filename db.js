@@ -3,12 +3,31 @@
 // original in `originals`, an edited screen-size render in `previews`, the
 // portrait segmentation in `masks`, and albums/presets/etc. in `kv`.
 // v1 → v2 adds `masks` + `kv`; existing photos are kept as-is.
+// RULES: never rename or delete this database or a store, and never remove
+// records in an upgrade. Upgrades only ever add missing stores.
 const NAME = 'lens', VERSION = 2;
 const IMG_STORES = ['originals', 'previews', 'masks'];
-let dbp;
+let dbp = null;
 
+// The connection is reopened whenever it's gone: iOS can drop it while the app
+// is in the background, and sometimes never answers the first open request.
 function open() {
-  return (dbp ||= new Promise((resolve, reject) => {
+  if (dbp) return dbp;
+  const p = (async () => {
+    for (let i = 0; ; i++) {
+      try { return await openOnce(4000 + i * 4000); }
+      catch (e) { if (i >= 2) throw e; await new Promise(r => setTimeout(r, 250)); }
+    }
+  })();
+  dbp = p;
+  p.catch(() => { if (dbp === p) dbp = null; }); // a failure is never remembered
+  return p;
+}
+const forget = db => { db._lost = true; dbp = null; };
+function openOnce(ms) {
+  return new Promise((resolve, reject) => {
+    let over = false;
+    const timer = setTimeout(() => { over = true; reject(new Error('The photo database didn’t answer')); }, ms);
     const r = indexedDB.open(NAME, VERSION);
     r.onupgradeneeded = () => {
       const db = r.result;
@@ -17,65 +36,107 @@ function open() {
       if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
     };
     r.onsuccess = () => {
+      clearTimeout(timer);
       const db = r.result;
-      db.onversionchange = () => db.close(); // let a newer tab upgrade
+      if (over) { db.close(); return; } // answered too late: a newer request took over
+      db.onversionchange = () => { db.close(); forget(db); }; // let a newer tab upgrade
+      db.onclose = () => forget(db);
       resolve(db);
     };
-    r.onerror = () => reject(r.error);
-    r.onblocked = () => reject(new Error('Close other Lens tabs to finish updating'));
-  }));
+    r.onerror = () => { clearTimeout(timer); reject(r.error); };
+    // onblocked: another tab is still open on an old version. It closes by itself; keep waiting (the timeout covers the rest).
+  });
 }
+// Runs a database job; if the connection turned out to be dead, reopens it once
+// and runs the job again. Jobs are idempotent (get / put / delete by key).
+const STALE = /connection|closing|closed|lost|InvalidState/i;
+async function run(job) {
+  const db = await open();
+  try { return await job(db); } catch (e) {
+    if (!(db._lost || e?.name === 'InvalidStateError' || STALE.test(e?.message || ''))) throw e;
+    forget(db);
+    try { db.close(); } catch { /* already gone */ }
+    return job(await open());
+  }
+}
+// After the app was in the background: check the connection before it's needed.
+export const checkDb = () => run(db => req(db.transaction('kv').objectStore('kv').count())).then(() => true, () => false);
 const req = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
 const done = t => new Promise((res, rej) => { t.oncomplete = () => res(); t.onerror = t.onabort = () => rej(t.error); });
 
 export const pack = async blob => ({ buf: await blob.arrayBuffer(), type: blob.type || 'image/jpeg' });
-export const unpack = p => (p ? new Blob([p.buf], { type: p.type }) : null);
+export function unpack(p) {
+  if (!p) return null;
+  if (p instanceof Blob) return p;
+  if (p.blob instanceof Blob) return p.blob;
+  return p.buf ? new Blob([p.buf], { type: p.type || 'image/jpeg' }) : null;
+}
 
 // rec: { id, created, w, h, meta, edits, fav, albums, thumb:{buf,type}, suggest? }
 export async function addPhoto(rec, original, preview, mask = null) {
   const [o, p, m] = await Promise.all([pack(original), pack(preview), mask ? pack(mask) : null]);
-  const db = await open();
-  const t = db.transaction(['photos', ...IMG_STORES], 'readwrite');
-  t.objectStore('photos').put(rec);
-  t.objectStore('originals').put(o, rec.id);
-  t.objectStore('previews').put(p, rec.id);
-  if (m) t.objectStore('masks').put(m, rec.id);
-  return done(t);
+  return run(db => {
+    const t = db.transaction(['photos', ...IMG_STORES], 'readwrite');
+    t.objectStore('photos').put(rec);
+    t.objectStore('originals').put(o, rec.id);
+    t.objectStore('previews').put(p, rec.id);
+    if (m) t.objectStore('masks').put(m, rec.id);
+    return done(t);
+  });
 }
 
 // Restore path (backup import): raw packed objects, no re-encoding.
 export async function putRaw(rec, { original, preview, mask }) {
-  const db = await open();
-  const t = db.transaction(['photos', ...IMG_STORES], 'readwrite');
-  t.objectStore('photos').put(rec);
-  t.objectStore('originals').put(original, rec.id);
-  if (preview) t.objectStore('previews').put(preview, rec.id);
-  if (mask) t.objectStore('masks').put(mask, rec.id);
-  return done(t);
+  return run(db => {
+    const t = db.transaction(['photos', ...IMG_STORES], 'readwrite');
+    t.objectStore('photos').put(rec);
+    t.objectStore('originals').put(original, rec.id);
+    if (preview) t.objectStore('previews').put(preview, rec.id);
+    if (mask) t.objectStore('masks').put(mask, rec.id);
+    return done(t);
+  });
 }
 
 export async function savePhoto(rec, preview) {
   const p = preview ? await pack(preview) : null;
-  const db = await open();
-  const t = db.transaction(['photos', 'previews'], 'readwrite');
-  t.objectStore('photos').put(rec);
-  if (p) t.objectStore('previews').put(p, rec.id);
-  return done(t);
+  if (rec.broken) return; // a placeholder for an unreadable record must never overwrite it
+  return run(db => {
+    const t = db.transaction(['photos', 'previews'], 'readwrite');
+    t.objectStore('photos').put(rec);
+    if (p) t.objectStore('previews').put(p, rec.id);
+    return done(t);
+  });
 }
 
+// Every photo, newest first, read one by one: a damaged record becomes a
+// placeholder ({ broken: true }) instead of failing the whole library.
+const timeOf = id => { const t = parseInt(String(id).slice(0, -6), 36); return t > 1e12 && t < 1e13 ? t : 0; }; // ids start with the time taken
 export async function listPhotos() {
-  const db = await open();
-  const all = await req(db.transaction('photos').objectStore('photos').getAll());
-  return all.sort((a, b) => b.created - a.created);
+  return run(async db => {
+    const keys = await req(db.transaction('photos').objectStore('photos').getAllKeys());
+    const out = [];
+    for (let i = 0; i < keys.length; i += 50) {
+      const st = db.transaction('photos').objectStore('photos');
+      out.push(...await Promise.all(keys.slice(i, i + 50).map(id => new Promise((res, rej) => {
+        const bad = () => res({ id, broken: true, created: timeOf(id), w: 0, h: 0, meta: {}, edits: null, albums: [] });
+        try {
+          const r = st.get(id);
+          r.onsuccess = () => { const p = r.result; p && typeof p === 'object' ? res(Number.isFinite(p.created) ? p : { ...p, created: timeOf(id) }) : bad(); };
+          r.onerror = ev => { ev.preventDefault(); ev.stopPropagation(); STALE.test(r.error?.message || '') ? rej(r.error) : bad(); };
+        } catch (e) { STALE.test(e?.message || '') || e?.name === 'InvalidStateError' ? rej(e) : bad(); }
+      }))));
+    }
+    return out.sort((a, b) => b.created - a.created);
+  });
 }
-export async function getPhoto(id) {
-  const db = await open();
-  return req(db.transaction('photos').objectStore('photos').get(id));
-}
-async function getFrom(store, id) {
-  const db = await open();
-  return req(db.transaction(store).objectStore(store).get(id));
-}
+// Just the newest photo (for the camera's thumbnail) without loading the rest.
+export const latestPhoto = () => run(db => new Promise((res, rej) => {
+  const r = db.transaction('photos').objectStore('photos').index('created').openCursor(null, 'prev');
+  r.onsuccess = () => res(r.result?.value || null);
+  r.onerror = () => rej(r.error);
+}));
+export const getPhoto = id => run(db => req(db.transaction('photos').objectStore('photos').get(id)));
+const getFrom = (store, id) => run(db => req(db.transaction(store).objectStore(store).get(id)));
 export const getOriginal = async id => unpack(await getFrom('originals', id));
 export const getPreview = async id => unpack(await getFrom('previews', id));
 export const getMask = async id => unpack(await getFrom('masks', id));
@@ -83,28 +144,22 @@ export const getRaw = (store, id) => getFrom(store, id);
 
 export async function putMask(id, blob) {
   const m = await pack(blob);
-  const db = await open();
-  const t = db.transaction('masks', 'readwrite');
-  t.objectStore('masks').put(m, id);
-  return done(t);
+  return run(db => { const t = db.transaction('masks', 'readwrite'); t.objectStore('masks').put(m, id); return done(t); });
 }
 
 export async function deletePhotos(ids) {
-  const db = await open();
-  const t = db.transaction(['photos', ...IMG_STORES], 'readwrite');
-  for (const id of ids) for (const s of ['photos', ...IMG_STORES]) t.objectStore(s).delete(id);
-  return done(t);
+  return run(db => {
+    const t = db.transaction(['photos', ...IMG_STORES], 'readwrite');
+    for (const id of ids) for (const s of ['photos', ...IMG_STORES]) t.objectStore(s).delete(id);
+    return done(t);
+  });
 }
 
 // ---- key/value: albums, custom presets, edit clipboard ----
 export async function kvGet(key, fallback = null) {
-  const db = await open();
-  const v = await req(db.transaction('kv').objectStore('kv').get(key));
+  const v = await run(db => req(db.transaction('kv').objectStore('kv').get(key)));
   return v === undefined ? fallback : v;
 }
 export async function kvSet(key, value) {
-  const db = await open();
-  const t = db.transaction('kv', 'readwrite');
-  t.objectStore('kv').put(value, key);
-  return done(t);
+  return run(db => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(value, key); return done(t); });
 }

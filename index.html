@@ -30,6 +30,29 @@
 <link rel="stylesheet" href="style.css">
 <link rel="modulepreload" href="util.js">
 <link rel="modulepreload" href="camera.js">
+<script>
+// Safety net, independent of the app code: if Lens can't start, go straight to
+// the page that shows and saves every stored photo.
+(function () {
+  var gone = false;
+  // First a true reload, once: right after an update Safari may still hold an old
+  // file in memory, and only a reload makes it ask again. Then the photo page.
+  window.__lensFail = function (why) {
+    if (gone) return; gone = true;
+    var last = 0; try { last = +sessionStorage.getItem('lens:heal') || 0; } catch (e) { last = Date.now(); }
+    if (Date.now() - last > 60000) { try { sessionStorage.setItem('lens:heal', Date.now()); if (why === 'library') sessionStorage.setItem('lens:open', 'library'); } catch (e) {}
+      var js = performance.getEntriesByType('resource').map(function (r) { return r.name; }).filter(function (n) { return n.indexOf(location.origin) === 0 && /\.m?js(\?|$)/.test(n); });
+      var done = false, again = function () { if (!done) { done = true; location.reload(); } };
+      Promise.all(js.map(function (n) { return fetch(n, { cache: 'reload' }).then(function (r) { return r.arrayBuffer(); }).catch(function () {}); })).then(again);
+      setTimeout(again, 4000);
+    }
+    else location.replace('recover.html?why=' + why);
+  };
+  var go = function () { if (!window.__lensReady) window.__lensFail('start'); };
+  addEventListener('load', function () { setTimeout(go, 1500); });   // app code has run by "load"; if it isn't ready now, it failed
+  setTimeout(function () { if (!window.__lensReady) document.getElementById('stuck').hidden = false; }, 9000); // still loading: offer a way out
+})();
+</script>
 <script type="module" src="app.js"></script>
 </head>
 <body>
@@ -84,6 +107,7 @@
       <button id="wb-lock" class="opt" hidden aria-label="Lock white balance"></button>
     </div>
     <div id="chips" role="toolbar" aria-label="Camera options" hidden>
+ <button class="chip" id="c-lib" aria-label="Open library"></button>
       <button class="chip" id="c-ratio" aria-label="Aspect ratio">3:4</button>
       <button class="chip" id="c-timer" aria-label="Timer"></button>
       <button class="chip" id="c-burst" aria-label="Burst mode"></button>
@@ -107,6 +131,7 @@
     <p id="start-msg">Camera access is needed to take photos.</p>
     <button id="start-btn" class="btn primary">Turn on camera</button>
     <button id="start-lib" class="btn">Open library</button>
+    <a class="btn" href="recover.html">Photo recovery</a>
   </div>
 </section>
 
@@ -148,7 +173,7 @@
     <button id="vw-sg-dismiss" class="icon" aria-label="Dismiss suggestion">&times;</button>
   </div>
   <div id="vw-smart" class="smart-chip" hidden><span id="vw-smart-txt"></span><button id="vw-smart-btn" class="opt"></button></div>
-  <div id="vw-stage"><img id="vw-img" alt=""></div>
+  <div id="vw-stage"><img id="vw-img" alt=""><div id="vw-bad" hidden><p>This photo can’t be shown here.</p><a class="btn" href="recover.html">Try photo recovery</a></div></div>
   <footer class="actionbar">
     <button id="vw-share" class="icon" aria-label="Export"></button>
     <button id="vw-fav" class="icon" aria-label="Favorite"></button>
@@ -196,6 +221,9 @@
     </nav>
   </div>
 </section>
+
+<!-- shown only while Lens is taking very long to start (works without the app code) -->
+<a id="stuck" href="recover.html?why=start" hidden>Lens is slow to start. Open my photos</a>
 
 <!-- ============ SHEETS / TOASTS ============ -->
 <div id="scrim" hidden></div>
