@@ -41,13 +41,14 @@
     <div id="viewfinder">
       <svg id="grid" preserveAspectRatio="none" viewBox="0 0 100 100" aria-hidden="true"></svg>
       <div id="pose-ghost" aria-hidden="true"></div>
-      <div id="level" hidden><i class="ref l"></i><i class="bar"></i><i class="ref r"></i></div>
+      <div id="level" aria-hidden="true"></div>
       <div id="countdown" hidden></div>
     </div>
     <canvas id="overlay" aria-hidden="true"></canvas>
     <canvas id="hist" aria-label="Histogram" hidden></canvas>
     <div id="focus-ring" hidden><span class="sun"></span></div>
     <div id="hint" class="pill" hidden></div>
+    <div id="motion-ask" hidden><button class="go" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h6M15 12h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="12" r="2.2" fill="currentColor"/></svg><span>Turn on the level</span></button><button class="x" type="button" aria-label="Not now">×</button></div>
     <div id="offline-pill" class="pill small" hidden></div>
     <div id="pose-match" class="pill small" hidden></div>
     <button id="ev-badge" class="pill small" hidden aria-label="Reset exposure"></button>

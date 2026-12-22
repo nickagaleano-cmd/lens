@@ -34,7 +34,7 @@ export function buildScene(det, g, W, H, vfp) {
   for (const o of det.objs) {
     const [x0, y0] = toView(o.box.x, o.box.y), [x1, y1] = toView(o.box.x + o.box.w, o.box.y + o.box.h);
     const box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-    if (o.label === 'person') { if (!people.some(p => iou(p.box, box) > 0.3)) people.push(Object.assign(personFromBox(box), { sure: Math.min(1, (o.score - 0.3) / 0.3) })); } // a weak box alone isn't sure enough to call it a person
+    if (o.label === 'person') { const twin = people.find(p => iou(p.box, box) > 0.3); if (twin) { if (o.score >= 0.4) twin.confirmed = true; } else people.push(Object.assign(personFromBox(box), { sure: Math.min(1, (o.score - 0.3) / 0.3) })); } // a weak box alone isn't sure enough to call it a person
     else objects.push({ box, label: o.label, score: o.score });
   }
   const faces = (det.faces || []).map(f => {
@@ -42,6 +42,8 @@ export function buildScene(det, g, W, H, vfp) {
     const pt = q => q && (([x, y]) => ({ x, y }))(toView(q.x, q.y));
     return { box: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, eyes: pt(f.eyes), nose: pt(f.nose) };
   });
+  // a face inside a body's head area confirms that body is a real person
+  for (const p of people) if (!p.confirmed && faces.some(f => { const cx = f.box.x + f.box.w / 2, cy = f.box.y + f.box.h / 2; return cx > p.box.x && cx < p.box.x + p.box.w && cy > p.box.y && cy < p.box.y + p.box.h * 0.5; })) p.confirmed = true;
   const st = imageStats(g.rgba, g.w, g.h, toGrid);
   let horizon = null, sal = null;
   if (st.horizon) horizon = { y: fromGrid(0, st.horizon.gy + 0.5)[1], angle: st.horizon.angle, strength: st.horizon.strength, line: st.horizon.line };
@@ -147,6 +149,7 @@ export function analyzeFrame({ bmp, vf, mode, prev, want }, detect = null) {
     if (want.classify) {
       const cls = classifyScene(scene);
       out.scene = cls;
+      out.who = scene.people.map(p => ({ sure: +(p.sure ?? -1).toFixed(2), ok: !!p.confirmed, pose: !!p.pts, h: +p.box.h.toFixed(2), w: +p.box.w.toFixed(2), x: +p.box.x.toFixed(2), y: +p.box.y.toFixed(2), vis: p.pts ? Object.values(p.pts).filter(q => q.v > 0.5).length : null })); // debug panel
       out.vTilt = scene.stats.vTilt; out.sym = scene.stats.sym; out.vert = scene.stats.vert; out.horz = scene.stats.horz; out.sky = scene.stats.skyLift;
       if (mode === 'auto' && cls.type !== 'none') frameMode = SCENE_MODE[cls.type];
       if (frameMode === 'portrait' && main?.feetY) frameMode = 'fullbody';

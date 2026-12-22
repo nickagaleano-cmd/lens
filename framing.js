@@ -89,6 +89,8 @@ export class Framer {
   }
 
   get tilt() { const c = this.ctx; return c?.levelKnown ? Math.abs(c.roll) : 0; }
+  // how well the view matches the suggested frame (0–1), for AUTO's score
+  get fit() { const t = this.target; return t ? iou(t, { x: 0, y: 0, w: this.A, h: 1 }) : 0; }
   get aligned() {
     const t = this.manual || this.target;
     if (!t || this.manual) return false;

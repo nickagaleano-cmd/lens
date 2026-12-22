@@ -64,6 +64,7 @@ export function personFromPose(lm, map) {
     pts: p,
     // how sure the body is real: head + shoulders seen clearly (rocks and trees can fool the pose model)
     sure: (['nose', 'le', 're', 'ls', 'rs'].reduce((t, k) => t + Math.min(1, p[k]?.v ?? 0), 0) / 5) * Math.min(1, vis.length / 7),
+    nvis: vis.length,
   };
 }
 export function personFromBox(box) {
@@ -438,7 +439,10 @@ export function classifyScene(scene) {
   // the pose model can see a "person" in an animal's face: an animal detected there wins
   const animals = scene.objects.filter(o => ANIMALS.has(o.label) && o.score > 0.45);
   const onAnimal = p => animals.some(o => { const c = { x: p.box.x + p.box.w / 2, y: p.box.y + p.box.h / 2 }; return c.x > o.box.x && c.x < o.box.x + o.box.w && c.y > o.box.y && c.y < o.box.y + o.box.h && overlap(p.box, o.box) / (area(p.box) || 1) > 0.5; });
-  people = people.filter(p => inView(p.box) && (p.sure ?? 1) > 0.6 && !onAnimal(p));
+  // A body from the pose model alone (no person box or face agrees) must look like one:
+  // most of its points seen and not wider than tall. Ridges and rocks fail this.
+  const bodyLike = p => !p.pts || p.confirmed || (p.nvis >= 13 && p.box.h >= 0.8 * p.box.w);
+  people = people.filter(p => inView(p.box) && (p.sure ?? 1) > 0.6 && bodyLike(p) && !onAnimal(p));
   const maxH = people.length ? Math.max(...people.map(p => Math.min(1, p.box.h))) : 0;
   const main = people.filter(p => p.box.h > maxH * 0.45 && p.box.h > 0.06);
   const n = main.length;

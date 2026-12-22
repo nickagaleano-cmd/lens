@@ -7,7 +7,8 @@ import { MODES, MODE, iou } from './score.js';
 import { aesthetic, aestheticReady, stopAesthetic } from './aesthetic.js';
 import { POSES, figureSVG, poseMatch } from './poses.js';
 import { initVision, visionStatus, onVisionStatus, call, stopVision, visionBroken, segmentPerson, checkEyes, scoreBurst } from './vision.js';
-import { AutoPilot, sceneName } from './autopilot.js';
+import { AutoPilot, sceneName, GOOD } from './autopilot.js';
+import { Level } from './level.js';
 import { diag, dlog, dset } from './diag.js';
 import { installDebugTaps } from './debug.js';
 import { listPhotos, getOriginal, addPhoto, savePhoto, putMask, pack, unpack, deletePhotos } from './db.js';
@@ -382,7 +383,8 @@ video.addEventListener('pause', () => { if (screen === 'camera' && camRunning &&
 
 // First tap: unlock audio + ask for motion permission. On touch, iOS only
 // counts pointerup/touchend as a user gesture, not pointerdown.
-addEventListener('pointerup', () => { primeAudio(); if (S.level || isAuto()) enableMotion(); }, { once: true, capture: true });
+// already allowed before: iOS still wants the request from a tap, but it won't ask again
+addEventListener('pointerup', () => { primeAudio(); if ((S.level || isAuto()) && (!needsMotionAsk || store.get('motionAsk', '') === 'granted')) enableMotion(); }, { once: true, capture: true });
 
 // ============================================================ modes
 function renderModes() {
@@ -830,7 +832,9 @@ function animateView(from, to, done) {
     cam.setDigital(from.dz * Math.pow(to.dz / from.dz, e));
     cam.panX = from.px + (to.px - from.px) * e; cam.panY = from.py + (to.py - from.py) * e;
     const cur = viewState();
-    framer.remap(box => remapBox(box, prev, cur)); prev = cur;
+    framer.remap(box => remapBox(box, prev, cur));
+    if (pilot.shot?.box) pilot.shot.box = remapBox(pilot.shot.box, prev, cur); // our own zoom isn't "a new moment"
+    prev = cur;
     applyVideoTransform(); renderZoomPills();
     if (k < 1) { snapAnim = requestAnimationFrame(step); return; }
     snapAnim = 0; lastSend = 0;
@@ -855,47 +859,65 @@ async function focusAt(X, Y) {
 }
 
 // ============================================================ motion: level + "is the phone moving?"
-let motionOn = false, roll = 0, pitch = 0, motionAt = 0, rollRaf = 0, wasFlat = false, levelKnown = false, lastMoveAt = 0, lastFastAt = 0;
-async function enableMotion(asked = false) {
-  if (motionOn || !('DeviceMotionEvent' in window)) return;
-  try {
-    if (typeof DeviceMotionEvent.requestPermission === 'function' && (await DeviceMotionEvent.requestPermission()) !== 'granted') { if (asked) toast('Motion access is off, so the level can’t show', 2500); return; }
-  } catch { return; }
-  motionOn = true;
-  addEventListener('devicemotion', onMotion);
+let motionOn = false, roll = 0, pitch = 0, motionAt = 0, levelKnown = false, lastMoveAt = 0, lastFastAt = 0;
+const level = new Level($('#level'));
+const needsMotionAsk = typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function';
+// iOS asks once per site; the permission must be requested from a tap. One request
+// covers motion and orientation (both share the same switch on iPhone).
+function requestMotion() {
+  const reqs = [DeviceMotionEvent.requestPermission()];
+  if (typeof DeviceOrientationEvent?.requestPermission === 'function') reqs.push(DeviceOrientationEvent.requestPermission().catch(() => 'denied'));
+  return Promise.all(reqs).then(r => r[0]);
 }
+async function enableMotion(asked = false, silent = false) {
+  if (motionOn || !('DeviceMotionEvent' in window)) return;
+  if (needsMotionAsk) {
+    let st = 'denied';
+    try { st = await requestMotion(); } catch { /* not from a tap */ if (silent) motionSilentFailed = true; return; }
+    if (silent && st !== 'granted') { motionSilentFailed = true; return; } // needs a tap: the prompt pill offers it
+    if (st !== 'granted') { if (asked) toast('Motion access is off — allow it for this site in Settings › Apps › Safari', 3200); store.set('motionAsk', 'denied'); hideMotionAsk(); return; }
+    store.set('motionAsk', 'granted');
+  }
+  motionOn = true; hideMotionAsk();
+  addEventListener('devicemotion', onMotion);
+  addEventListener('deviceorientation', e => level.orientation(e, performance.now()));
+}
+// The one-tap prompt: shown on iPhone until motion is allowed (or declined).
+function maybeAskMotion() {
+  const want = (S.level || isAuto()) && screen === 'camera';
+  $('#motion-ask').hidden = !(needsMotionAsk && motionSilentFailed && !motionOn && want && !['denied', 'later', 'granted'].includes(store.get('motionAsk', ''))); // allowed before: the first tap anywhere turns it back on
+}
+function hideMotionAsk() { $('#motion-ask').hidden = true; }
+$('#motion-ask .go').onclick = e => { e.stopPropagation(); enableMotion(true); };
+$('#motion-ask .x').onclick = e => { e.stopPropagation(); store.set('motionAsk', 'later'); hideMotionAsk(); };
+// Browsers that grant motion without asking (Android, desktop) just get it; iPhone
+// refuses without a tap, and then the one-tap prompt appears.
+let motionSilentFailed = false;
+enableMotion(false, true);
 function onMotion(e) {
-  const rr = e.rotationRate;
+  const rr = e.rotationRate, now = performance.now();
   const spin = rr ? Math.hypot(rr.alpha || 0, rr.beta || 0, rr.gamma || 0) : 0;
-  if (spin > 18) lastMoveAt = performance.now();
-  if (spin > 70) lastFastAt = performance.now();
+  if (spin > 18) lastMoveAt = now;
+  if (spin > 70) lastFastAt = now;
   const g = e.accelerationIncludingGravity;
   if (!g || g.x == null) return;
-  const mag = Math.hypot(g.x, g.y, g.z) || 1;
-  const facingDown = Math.abs(g.z) / mag > 0.8;
-  // iOS and the spec disagree on gravity's sign; folding into ±90° makes both agree.
-  let a = (Math.atan2(g.x, g.y) * 180) / Math.PI;
-  if (a > 90) a -= 180; else if (a < -90) a += 180;
-  roll += (a - roll) * 0.25;
+  level.screenAngle = screenAngle();
+  level.gravity(g, now);
+  roll = level.roll; levelKnown = level.known; motionAt = now;
   // camera tilted up/down (converging verticals): 0 when the phone stands upright
-  pitch += ((Math.atan2(g.z, Math.hypot(g.x, g.y)) * 180) / Math.PI - pitch) * 0.25;
-  levelKnown = !facingDown; motionAt = performance.now();
-  if (rollRaf || !S.level) return;
-  rollRaf = requestAnimationFrame(() => {
-    rollRaf = 0;
-    const lv = $('#level');
-    lv.hidden = facingDown || Math.abs(roll) > 40 || screen !== 'camera';
-    const flat = Math.abs(roll) < 1;
-    lv.classList.toggle('flat', flat);
-    $('.bar', lv).style.transform = `rotate(${flat ? 0 : roll}deg)`;
-    if (flat && !wasFlat) navigator.vibrate?.(8);
-    wasFlat = flat;
-  });
+  const n = level.n; pitch = (Math.atan2(n.z, Math.hypot(n.x, n.y)) * 180) / Math.PI;
+}
+const screenAngle = () => window.screen?.orientation?.angle ?? (typeof window.orientation === 'number' ? window.orientation : 0);
+let askAt = 0;
+function paintLevel(now) {
+  if (now - askAt > 500) { askAt = now; maybeAskMotion(); }
+  level.enabled = S.level;
+  level.render(now, screen === 'camera' && camRunning);
 }
 
 // ============================================================ analysis loop (worker) + overlay (main, 60 fps)
 let aiMsg = null;
-let lastT = performance.now(), lastSend = 0, busy = false, result = null, vErrors = 0, vRestarts = 0, zebraMask = null, zebraCanvas = null, hintKey = '', lastLuma = 128;
+let lastAnaView = '', lastT = performance.now(), lastSend = 0, busy = false, result = null, vErrors = 0, vRestarts = 0, zebraMask = null, zebraCanvas = null, hintKey = '', lastLuma = 128;
 const anaCanvas = makeCanvas(2, 2), anaCtx = anaCanvas.getContext('2d');
 
 // Adaptive rate: fast while the phone (or scene) moves, slow when still.
@@ -915,7 +937,8 @@ function tick(now) {
   requestAnimationFrame(tick);
   const dt = Math.min(0.1, (now - lastT) / 1000);
   lastT = now;
-  if (screen !== 'camera' || !camRunning || !cam.ready) return;
+  if (screen !== 'camera' || !camRunning || !cam.ready) { if (level.visible) paintLevel(now); return; }
+  paintLevel(now);
   if (stage.clientWidth !== laidOut.w || stage.clientHeight !== laidOut.h) layout();
   if (!busy && !snapAnim && now > zoomSettle && wantsVision() && now - lastSend > analysisInterval(now)) sendFrame(now);
   framer.step(dt, now, { roll, levelKnown, zoom: cam.zoom, moving: now - lastFastAt < 450, dark: lastLuma < 14 });
@@ -960,8 +983,10 @@ async function sendFrame(now) {
       anaMs = anaMs ? anaMs * 0.9 + (t - now) * 0.1 : t - now;
       if (!lowPower && anaFrames > 8 && anaMs > 160) { lowPower = true; dlog('ai', `slow analysis (${Math.round(anaMs)} ms) → low-power mode`); }
     }
-    if (res.motion > 7) lastMoveAt = t;
-    if (res.motion > 16) lastFastAt = t;
+    // image motion right after a zoom/pan is our own doing, not the phone or subject moving
+    const vk = `${view0.Z.toFixed(3)},${Math.round(view0.px)},${Math.round(view0.py)}`, sameView = vk === lastAnaView; lastAnaView = vk;
+    if (sameView && res.motion > 7) lastMoveAt = t;
+    if (sameView && res.motion > 16) lastFastAt = t;
     lastLuma = res.luma ?? 128;
     // ignore results computed for a view that has since changed (zoom/snap)
     const v = viewState();
@@ -1180,19 +1205,19 @@ let eyesBusy = false, eyesAt = 0, lastTarget = null, targetMovedAt = 0, autoFaul
 const MIN_CROP_LONG = 1280; // a digital crop never goes below this many pixels on its long side
 
 function enterAuto(on) {
-  pilot.reset(); lostAt = 0; autoView = null; lastTarget = null;
+  pilot.reset(); lostAt = 0; autoView = null; lastTarget = null; clearMoment();
   $('#auto-undo').hidden = true;
   $('#auto-debug').hidden = !(on && S.autoDebug);
   if (on) {
     framer.reset(); lastSend = 0;
     initVision();
-    enableMotion(true); // tapping AUTO is a user gesture, so iOS can ask for motion access here
+    if (!needsMotionAsk || store.get('motionAsk', '') === 'granted') enableMotion(); // else the one-tap prompt offers it
   } else if (cam.digital > 1.001 || cam.hw > 1.001) autoZoomOut(true);
   syncChips(); syncFrameTools();
 }
 function toggleAutoShoot() {
   S.autoShoot = !S.autoShoot; save('autoShoot'); syncChips();
-  pilot.armedAt = 0;
+  pilot.cancelArm(performance.now() - 2500);
   toast(S.autoShoot ? 'Auto-shoot on — Lens takes the photo when everything is right' : 'Auto-shoot off — Lens frames and zooms, you press the shutter', 2600);
 }
 $('#autoshoot-btn').onclick = () => toggleAutoShoot();
@@ -1235,16 +1260,20 @@ function viewForBox(t) {
 function animateAutoView(to, done) {
   cancelAnimationFrame(snapAnim);
   const from = { hw: cam.hasHwZoom ? cam.hw : 1, dig: cam.digital, px: cam.panX, py: cam.panY };
-  const t0 = performance.now(), D = 480;
+  // gentle ease-in-out, longer for bigger moves: no jumps, no lurching
+  const dist = Math.abs(Math.log((to.hw * to.dig) / (from.hw * from.dig))) + Math.hypot(to.px - from.px, to.py - from.py) / Math.max(200, stage.clientWidth);
+  const t0 = performance.now(), D = Math.round(Math.min(950, 450 + 520 * dist));
   let prev = viewState();
   result = null;
   const step = now => {
-    const k = Math.min(1, (now - t0) / D), e = 1 - Math.pow(1 - k, 3);
+    const k = Math.min(1, (now - t0) / D), e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
     const hw = from.hw * Math.pow(to.hw / from.hw, e), dig = from.dig * Math.pow(to.dig / from.dig, e);
     cam.setView(hw, dig);
     cam.panX = from.px + (to.px - from.px) * e; cam.panY = from.py + (to.py - from.py) * e;
     const cur = viewState();
-    framer.remap(box => remapBox(box, prev, cur)); prev = cur;
+    framer.remap(box => remapBox(box, prev, cur));
+    if (pilot.shot?.box) pilot.shot.box = remapBox(pilot.shot.box, prev, cur); // our own zoom isn't "a new moment"
+    prev = cur;
     applyVideoTransform(); renderZoomPills();
     if (k < 1) { snapAnim = requestAnimationFrame(step); return; }
     snapAnim = 0; lastSend = 0;
@@ -1283,8 +1312,8 @@ function autoTick(now) {
   if (t) lostAt = 0; else if (!lostAt) lostAt = now;
   const steadyMs = now - lastMoveAt;
   // 1) zoom to the composition the pilot settled on
-  const zoomFree = !snapAnim && !autoBusy && now - userZoomAt > 4000 && now - autoZoomAt > 900;
-  if (zoomFree && pilot.type !== 'none' && t && !framer.aligned && now - targetMovedAt > 350 && steadyMs > 250) {
+  const zoomFree = !snapAnim && !autoBusy && now - userZoomAt > 4000 && now - autoZoomAt > 700;
+  if (zoomFree && t && !framer.aligned && now - targetMovedAt > 200 && steadyMs > 250) { // as soon as there's a subject
     if (pilot.type === 'landscape' && cam.ultraId && cam.zoom > 0.6 && !autoView) setUltraWide();
     else autoZoomTo(t);
   }
@@ -1293,7 +1322,7 @@ function autoTick(now) {
   if (pilot.needChange) pilot.sceneMoved(now, lastFastAt > (pilot.shot?.t ?? 0) ? 'moved' : t && pilot.shot?.box && iou(t, pilot.shot.box) < 0.6 ? 'subject' : null);
   // 2) eyes: checked a few times a second while people are in the frame
   const aiReady = visionStatus() === 'ready';
-  if (pilot.wantsEyes() && aiReady && !eyesBusy && t && now - eyesAt > (pilot.armedAt ? 250 : 600) && camRunning) {
+  if (pilot.wantsEyes() && aiReady && !eyesBusy && t && now - eyesAt > (pilot.score >= 60 ? 250 : 600) && camRunning) {
     eyesBusy = true; eyesAt = now;
     const c = cam.grab(captureRect(), 1280);
     checkEyes(c, headRois()).then(r => { if (r) pilot.eyes = { ...r, t: performance.now() }; }).catch(() => {}).finally(() => { eyesBusy = false; freeCanvas(c); });
@@ -1315,15 +1344,32 @@ function autoTick(now) {
     else { const ix = Math.max(0, Math.min(A, b.x + b.w) - Math.max(0, b.x)), iy = Math.max(0, Math.min(1, b.y + b.h) - Math.max(0, b.y)); closeOK = (ix * iy) / (b.w * b.h || 1) > 0.6; }
   }
   const atLimit = closeOK || !!autoView && ( (pilot.zoomLimit === 'Step closer' && (fits || scenery)) || (scenery && !!pilot.zoomLimit));
+  const zooming = !!snapAnim || now < zoomSettle;
   const d = pilot.decide({
-    now, target: !!t, aligned: framer.aligned || atLimit, zooming: !!snapAnim || now < zoomSettle, zoomLimit: pilot.zoomLimit,
+    now, target: !!t, fit: Math.max(framer.fit, atLimit ? 0.9 : 0), zooming, zoomLimit: atLimit ? null : pilot.zoomLimit,
     luma: lastLuma, clipHi: result?.clipHi, steadyMs, roll, pitch, levelKnown: levelKnown && now - motionAt < 1000,
     allIn, autoShoot: S.autoShoot, busy: autoBusy || shooting || bursting, aiReady, broken: false,
   });
-  paintShutterRing(d.p);
+  paintShutterRing(pilot.type === 'none' ? 0 : d.score / 100, d.score >= GOOD && !d.fail);
+  // 4) rolling buffer of the moment: full-quality frames with their live score
+  if (!zooming && !autoBusy && !d.fail && d.score >= 55 && now - momentAt > MOMENT_EVERY) bufferMoment(now, d.score);
+  if (d.fail && d.fail !== 'eyes' && d.fail !== 'ready' && moment.length) clearMoment();
   if (d.fire) fireAuto();
   paintAutoDebug(now);
 }
+
+// The moment buffer: the last ~0.8 s of good frames (same view, full resolution),
+// so the saved photo is the best of the moment, not just the last frame.
+const MOMENT_MAX = 6, MOMENT_EVERY = 130, MOMENT_AGE = 1200;
+let moment = [], momentAt = 0, momentKey = '';
+function bufferMoment(now, score) {
+  const rect = captureRect(), key = `${Math.round(rect.x)},${Math.round(rect.y)},${Math.round(rect.w)},${Math.round(rect.h)}`;
+  if (key !== momentKey) { clearMoment(); momentKey = key; }
+  momentAt = now;
+  moment.push({ t: now, score, canvas: cam.grab(rect), rois: pilot.people ? headRois() : null });
+  while (moment.length > MOMENT_MAX || (moment.length && now - moment[0].t > MOMENT_AGE)) freeCanvas(moment.shift().canvas);
+}
+function clearMoment() { moment.forEach(m => freeCanvas(m.canvas)); moment = []; momentKey = ''; }
 // Head areas of the people AUTO is framing (0–1 of the viewfinder), for the eyes check.
 function headRois() {
   const r = result, A = F.w / F.h;
@@ -1343,10 +1389,13 @@ async function setUltraWide() {
   renderZoomPills(); applyVideoTransform();
   autoView = viewState();
 }
-function paintShutterRing(p) {
+// The score ring around the shutter: fills as the moment gets better, yellow from 70.
+function paintShutterRing(p, good = false) {
   const sh = $('#shutter');
-  sh.style.setProperty('--p', p);
+  const q = Math.round(p * 100) / 100;
+  if (sh._p !== q) { sh._p = q; sh.style.setProperty('--p', q); }
   sh.classList.toggle('arming', p > 0);
+  sh.classList.toggle('good', good);
 }
 
 // Sharpness of a canvas (variance of the Laplacian on a 256 px copy) — the
@@ -1362,30 +1411,35 @@ function localSharp(c) {
   return s2 / n - (s / n) ** 2;
 }
 
-// The auto shot: a burst of 4 frames → the best one is kept, the rest dropped
-// (or kept too, if "Keep all" is on). Bad bursts (eyes closed) are thrown away.
+// The auto shot: the buffered frames of this moment plus two fresh ones are
+// rated (live score + sharpness + open eyes) and the best is kept; the rest are
+// dropped (or kept too, if "Keep all" is on). A closed-eyes best is thrown away.
 async function fireAuto() {
   if (autoBusy || !camRunning || !cam.ready) return;
   autoBusy = true;
-  const t0 = performance.now(), type = pilot.type, frames = [];
+  const t0 = performance.now(), type = pilot.type, liveScore = pilot.score;
+  let cands = [];
   try {
     const rect = captureRect();
     feedback();
+    // the moment so far (same framing only) + two fresh frames
+    cands = moment.filter(m => t0 - m.t < MOMENT_AGE).map(m => ({ canvas: m.canvas, score: m.score, t: m.t }));
+    moment = moment.filter(m => !cands.some(c => c.canvas === m.canvas)); clearMoment();
     await new Promise(r => requestAnimationFrame(r));
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 2; i++) {
       if (i) { await cam.nextFrame(); await sleep(40); }
-      frames.push(cam.grab(rect));
+      cands.push({ canvas: cam.grab(rect), score: liveScore, t: performance.now() });
     }
-    let scores = null;
-    if (visionStatus() === 'ready') scores = await Promise.race([scoreBurst(frames, pilot.people ? headRois() : null), sleep(5000).then(() => null)]).catch(() => null);
-    const viaAI = !!scores;
-    if (!scores) scores = frames.map(c => ({ sharp: localSharp(c), eyes: null, faces: 0, framing: 0 }));
-    const maxSharp = Math.max(...scores.map(x => x.sharp), 1e-6), maxFr = Math.max(...scores.map(x => x.framing), 1e-6);
-    const total = scores.map(x => 0.55 * (x.sharp / maxSharp) + (x.faces && x.eyes != null ? 0.35 * x.eyes + 0.05 * (x.smile || 0) : 0.35) + 0.1 * Math.max(0, x.framing / maxFr));
-    const best = total.indexOf(Math.max(...total)), bs = scores[best];
+    const frames = cands.map(c => c.canvas);
+    let q = null;
+    if (visionStatus() === 'ready') q = await Promise.race([scoreBurst(frames, pilot.people ? headRois() : null), sleep(5000).then(() => null)]).catch(() => null);
+    const viaAI = !!q;
+    if (!q) q = frames.map(c => ({ sharp: localSharp(c), eyes: null, faces: 0 }));
+    cands.forEach((c, i) => Object.assign(c, { sharp: q[i].sharp, eyes: q[i].eyes, faces: q[i].faces, smile: q[i].smile }));
+    const best = AutoPilot.pick(cands), bs = cands[best];
     const people = ['person', 'couple', 'group'].includes(type);
     const why = people && bs.faces && bs.eyes != null && bs.eyes < 0.5 ? 'Eyes closed — trying again' : null;
-    pilot.lastBurst = { at: t0, n: frames.length, best, viaAI, scores: scores.map((x, i) => ({ sharp: Math.round(x.sharp), eyes: x.eyes == null ? null : +x.eyes.toFixed(2), total: +total[i].toFixed(2) })), rejected: why };
+    pilot.lastBurst = { at: t0, n: cands.length, best, viaAI, buffered: cands.length - 2, scores: cands.map(x => ({ live: x.score, sharp: Math.round(x.sharp), eyes: x.eyes == null ? null : +x.eyes.toFixed(2), total: x.total, ago: Math.round(t0 - x.t) })), rejected: why };
     if (why) { pilot.onReject(performance.now(), why); frames.forEach(freeCanvas); return; }
     const { freshEdits } = await glMod();
     const make = (canvas, i) => {
@@ -1395,7 +1449,7 @@ async function fireAuto() {
       edits.geo.straighten = pilot.straighten(type);
       return {
         id: uid(), created: Date.now() + i, w: canvas.width, h: canvas.height, fav: false, albums: [], edits, smart: null,
-        meta: { zoom: +cam.zoom.toFixed(2), aspect: S.ratio, facing: cam.facing, lens: cam.lens, mode: 'auto', scene: type, burst: S.autoKeepAll, best: i === best },
+        meta: { zoom: +cam.zoom.toFixed(2), aspect: S.ratio, facing: cam.facing, lens: cam.lens, mode: 'auto', scene: type, score: cands[i].score, burst: S.autoKeepAll, best: i === best },
       };
     };
     const rec = make(frames[best], best);
@@ -1403,10 +1457,10 @@ async function fireAuto() {
     queueSave(rec, frames[best]);
     frames.forEach((c, i) => { if (i === best) return; if (S.autoKeepAll) queueSave(make(c, i), c); else freeCanvas(c); });
     lastShotId = rec.id;
-    pilot.onShot(performance.now(), { box: framer.target ? { ...framer.target } : null, id: rec.id });
+    pilot.onShot(performance.now(), { box: framer.target ? { ...framer.target } : null, id: rec.id, score: bs.score });
     showUndo();
   } catch (e) {
-    frames.forEach(freeCanvas);
+    cands.forEach(c => freeCanvas(c.canvas));
     autoFault(e);
     toast('Auto shot failed — tap to shoot', 1800);
   } finally { autoBusy = false; }
@@ -1443,9 +1497,10 @@ function paintAutoDebug(now) {
     `scene <b>${pilot.type}</b> ${sceneName(pilot.type, pilot.count) ? '(' + sceneName(pilot.type, pilot.count) + ')' : ''} · confidence ${pilot.conf.toFixed(2)}${pilot.type !== 'none' ? ` · locked ${((now - pilot.lockedAt) / 1000).toFixed(1)} s` : ''}`,
     'scores ' + top.map(([k, v]) => `${k} ${v.toFixed(2)}`).join(' · '),
     r ? `frame: ${r.people ?? 0} people · ${r.kind || 'no subject'} · luma ${Math.round(r.luma ?? 0)} · motion ${(r.motion ?? 0).toFixed(1)} · sharp ${r.sharp ?? '–'}${r.horizon ? ` · horizon ${r.horizon.angle.toFixed(1)}°` : ''}${r.sym != null ? ` · sym ${r.sym.toFixed(2)}` : ''}` : 'frame: —',
-    d ? 'gates ' + d.gates.map(g => `<span class="${g.ok ? 'yes' : 'no'}">${g.ok ? '✓' : '✗'}${g.id}${g.info ? ' ' + esc2(g.info) : ''}</span>`).join('  ') : '',
-    d ? `decision: ${d.fire ? 'SHOOT' : d.p ? `counting down ${Math.round(d.p * 100)}%` : S.autoShoot ? (d.fail ? 'waiting — ' + esc2(d.why) : 'ready') : 'auto-shoot off'}${d.unsure ? ' · unsure → tap to shoot' : ''}` : '',
-    pilot.lastBurst ? `last burst: ${pilot.lastBurst.n} frames${pilot.lastBurst.viaAI ? ' (AI)' : ' (sharpness only)'} → ${pilot.lastBurst.rejected ? 'rejected: ' + esc2(pilot.lastBurst.rejected) : 'kept #' + (pilot.lastBurst.best + 1)} · ` + pilot.lastBurst.scores.map(x => `${x.total}${x.eyes != null ? '/eyes ' + x.eyes : ''}`).join(' ') : 'last burst: —',
+    d?.parts ? `<b>score ${d.score}</b> · ` + Object.keys(d.weights).map(k => `${k} ${Math.round((d.parts[k] ?? 1) * d.weights[k])}/${d.weights[k]}`).join(' · ') + ` · buffer ${moment.length}` : '',
+    d ? 'stops ' + d.gates.map(g => `<span class="${g.ok ? 'yes' : 'no'}">${g.ok ? '✓' : '✗'}${g.id}${g.info ? ' ' + esc2(g.info) : ''}</span>`).join('  ') : '',
+    d ? `decision: ${d.fire ? 'SHOOT — ' + esc2(d.why) : S.autoShoot ? (d.fail ? 'waiting — ' + esc2(d.why) : esc2(d.why)) : 'auto-shoot off'}${d.unsure ? ' · below 70 for 5 s → tap to shoot' : ''}` : '',
+    pilot.lastBurst ? `last shot: best of ${pilot.lastBurst.n} (${pilot.lastBurst.buffered} buffered)${pilot.lastBurst.viaAI ? ' · AI' : ' · sharpness only'} → ${pilot.lastBurst.rejected ? 'rejected: ' + esc2(pilot.lastBurst.rejected) : 'kept #' + (pilot.lastBurst.best + 1)} · ` + pilot.lastBurst.scores.map(x => `${x.total}(${x.live}${x.eyes != null ? ' e' + x.eyes : ''})`).join(' ') : 'last shot: —',
   ];
   el.innerHTML = lines.join('\n');
 }
@@ -1470,8 +1525,8 @@ shutter.addEventListener('pointerup', async () => {
   if (counting) { counting.cancel = true; toast('Timer cancelled', 1000); return; }
   if (isAuto()) {
     if (autoBusy) return;
-    if (pilot.armedAt) { pilot.cancelArm(performance.now()); toast('Auto-shot cancelled', 1000); return; }
-    shoot(); return;
+    // a tap always shoots now (the best buffered moment if AUTO was nearly there)
+    pilot.cancelArm(performance.now()); shoot(); return;
   }
   if (S.burst && !S.timer && S.mode !== 'night') return; // burst already running
   if (S.timer && !(await countdown(S.timer))) return;
@@ -1761,10 +1816,10 @@ function openSettings() {
       if (k === 'withOriginal') store.set(k, v); else { S[k] = v; save(k); }
       t.classList.toggle('on', v); t.setAttribute('aria-checked', v);
       if (k === 'guide') { if (v) { lastSend = 0; initVision(); } hintKey = '-'; syncFrameTools(); syncChips(); }
-      if (k === 'level') { if (v) enableMotion(true); else $('#level').hidden = true; }
+      if (k === 'level' && v) { if (store.get('motionAsk', '') !== 'granted') store.set('motionAsk', ''); enableMotion(true); }
       if (k === 'hist') $('#hist').hidden = !v;
       if (k === 'zebra') zebraMask = null;
-      if (k === 'autoShoot') { syncChips(); pilot.armedAt = 0; }
+      if (k === 'autoShoot') syncChips();
       if (k === 'autoDebug') dbgAt = 0;
       if ((k === 'hist' || k === 'zebra') && v) initVision();
     }));
