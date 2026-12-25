@@ -6,20 +6,20 @@ import { Framer } from './framing.js';
 import { MODES, MODE, iou } from './score.js';
 import { aesthetic, aestheticAll, aestheticReady, stopAesthetic, warmAesthetic } from './aesthetic.js';
 import { POSES, figureSVG, poseMatch } from './poses.js';
-import { initVision, visionStatus, onVisionStatus, call, stopVision, visionBroken, segmentPerson, checkEyes, warmFace, burstSharpness, faceCrops, checkFaces } from './vision.js';
+import { initVision, visionStatus, onVisionStatus, call, stopVision, visionBroken, segmentPerson, checkEyes, warmFace, burstSharpness, faceCrops, checkFaces, toBitmap } from './vision.js';
 import { AutoPilot, sceneName, GOOD } from './autopilot.js';
 import { queueScore, whenIdle } from './photoscore.js';
 import { Level } from './level.js';
 import { diag, dlog, dset } from './diag.js';
 import { installDebugTaps } from './debug.js';
-import { latestPhoto, checkDb, getOriginal, addPhoto, savePhoto, putMask, pack, unpack, deletePhotos } from './db.js';
+import { latestPhoto, checkDb, getOriginal, getPreview, addPhoto, savePhoto, putMask, pack, unpack, deletePhotos } from './db.js';
 
 // ============================================================ settings (remembered)
 const RATIOS = { '3:4': 3 / 4, '1:1': 1, '4:5': 4 / 5, '9:16': 9 / 16, '16:9': 16 / 9 };
 const RATIO_KEYS = Object.keys(RATIOS);
 const GRIDS = ['off', 'thirds', 'golden', 'center'];
 const TIMERS = [0, 3, 10];
-const DEFAULTS = { view: 'photo', autoMode: 'people', autoShoot: true, autoKeepAll: false, autoDebug: false, flash: 'off', tray: false, ratioPrev: '3:4', mode: 'auto', ratio: '3:4', grid: 'thirds', timer: 0, burst: false, autoCap: false, level: true, sound: true, maxRes: true, processing: 'natural', hist: false, zebra: false, facing: 'environment', zoom: 1, ev: 0, guide: true, bias: {} };
+const DEFAULTS = { view: 'photo', autoMode: 'people', pack: 'auto', autoShoot: true, autoKeepAll: false, autoDebug: false, flash: 'off', tray: false, ratioPrev: '3:4', mode: 'auto', ratio: '3:4', grid: 'thirds', timer: 0, burst: false, autoCap: false, level: true, sound: true, maxRes: true, processing: 'natural', hist: false, zebra: false, facing: 'environment', zoom: 1, ev: 0, guide: true, bias: {} };
 const S = Object.fromEntries(Object.entries(DEFAULTS).map(([k, v]) => [k, store.get(k, v)]));
 // The mode wheel. PEOPLE and LANDSCAPE are the two AUTO modes: the AI recognises
 // the scene, frames and zooms, coaches, and shoots by itself. Photo, Portrait and
@@ -54,7 +54,7 @@ let softEv = 0, hwEv = 0;             // exposure bias: software (as an edit) or
 
 // ============================================================ lazy modules
 let libMod = null, editor = null;
-const api = { show, openEditor, refreshThumb, screen: () => screen };
+const api = { show, openEditor, refreshThumb, screen: () => screen, openRefs: () => openRefs() };
 // Memoise the promise (not the module) so a prefetch racing a tap can't init twice.
 // A failure is not remembered: the next tap tries again.
 const lib = () => (libMod ||= import('./library.js').then(m => { m.initLibrary(api); return m; }).catch(e => { libMod = null; throw e; }));
@@ -69,6 +69,8 @@ const openLib = () => withSpinner((async () => {
 const renderMod = () => import('./render.js');
 const glMod = () => import('./gl.js');
 const sceneMod = () => import('./scene.js');
+let refs = null, refsMod = null; // reference packs (refs.js), loaded when LANDSCAPE opens
+const loadRefsMod = () => (refsMod ||= import('./refs.js').then(async m => { await m.loadRefs(); return (refs = m); }).catch(e => { refsMod = null; throw e; }));
 
 async function openEditor(rec) {
   const [{ Editor }, img] = await withSpinner(Promise.all([import('./editor.js'), getOriginal(rec.id).then(b => decodeBitmap(b))]));
@@ -202,6 +204,7 @@ function layout() {
   // framing tools sit bottom-right, in easy reach of the right thumb
   Object.assign($('#frame-tools').style, { top: `${zoomY - 58}px`, right: `${CW - F.x - F.w + 10}px` });
   Object.assign($('#res-badge').style, { top: `${zoomY + 9}px`, left: `${F.x + 10}px` });
+  Object.assign($('#pack-chip').style, { top: `${zoomY - 38}px`, left: `${F.x + 10}px` });
   $('#pose-picker').style.bottom = `${ctrlH}px`;
   zebraCanvas = null;
   drawGrid();
@@ -310,6 +313,7 @@ async function startCamera(facing = cam.facing) {
       if (S.ev) setEv(S.ev, false);
       syncEvRow();
       if (wantsVision()) initVision();
+      if (isAuto()) warmModels(); // back from the background: the models may have been let go
       syncDeviceControls();
       if (isStandalone()) import('./welcome.js').then(m => m.tour()).catch(() => {});
     } catch (e) {
@@ -1058,7 +1062,7 @@ async function sendFrame(now) {
     if (cam.mirrored) { anaCtx.translate(w, 0); anaCtx.scale(-1, 1); }
     anaCtx.drawImage(video, vx0, vy0, vw, vh, 0, 0, w, h);
     const vfr = { x: (F.x - E.x) / E.w, y: (F.y - E.y) / E.h, w: F.w / E.w, h: F.h / E.h };
-    const want = { framing: guideOn(), pose: !!S.pose, hist: S.hist, zebra: S.zebra, classify: isAuto() && S.view };
+    const want = { framing: guideOn(), pose: !!S.pose, hist: S.hist, zebra: S.zebra, classify: isAuto() && S.view, ...(S.view === 'landscape' && pilot.nature ? { nature: pilot.nature } : {}) };
     // steady with a person in view: look for objects less often; scenery: look for bodies less often
     const pace = { objects: result?.people > 0 && now - lastMoveAt > 800 && (!isAuto() || pilot.looked(now)) ? 4 : 2, pose: S.view === 'landscape' ? 2 : 1 };
     const view0 = viewState();
@@ -1074,7 +1078,7 @@ async function sendFrame(now) {
     // by them switched every device to low-power mode for good.
     if (++anaFrames > 3) {
       anaMs = anaMs ? anaMs * 0.9 + (t - now) * 0.1 : t - now;
-      if (!lowPower && anaFrames > 8 && anaMs > 160) { lowPower = true; dlog('ai', `slow analysis (${Math.round(anaMs)} ms) → low-power mode`); }
+      if (!lowPower && anaFrames > 8 && anaMs > 160 && !(params.has('demo') && params.has('fast'))) { lowPower = true; dlog('ai', `slow analysis (${Math.round(anaMs)} ms) → low-power mode`); }
     }
     // image motion right after a zoom/pan is our own doing, not the phone or subject moving
     const vk = `${view0.Z.toFixed(3)},${Math.round(view0.px)},${Math.round(view0.py)}`, ak = `${w}x${h}`;
@@ -1092,6 +1096,7 @@ async function sendFrame(now) {
         applyAesPick(res, t);
         framer.update(res, F.w / F.h, t, { moving: t - lastFastAt < 450 });
         scoreAesthetics(res, t);
+        compareRefs(vfr, t);
       }
     }
     if (res.hist) drawHistogram(res.hist, res.clipHi);
@@ -1134,6 +1139,44 @@ async function scoreAesthetics(res, t) {
     aesPick = { c: alts[bi].c, t: performance.now(), aes: scores[bi] };
   } catch { /* rule-based framing carries on */ } finally { aesBusy = false; }
 }
+
+// Reference packs: about once a second in LANDSCAPE, a small copy of the view is
+// compared with your reference photos. It's a job of its own in the worker, after the
+// live frame has its answer, so the live loop never waits for it. Not in low power.
+let likeBusy = false, likeAt = 0;
+async function compareRefs(r, t) {
+  if (S.view !== 'landscape' || lowPower || likeBusy || !refs || !refs.refCount() || t - likeAt < 950 || t - lastFastAt < 300 || burstBusy || visionStatus() !== 'ready') return;
+  likeBusy = true; likeAt = t;
+  try {
+    const W = anaCanvas.width, H = anaCanvas.height;
+    const bmp = await createImageBitmap(anaCanvas, Math.round(r.x * W), Math.round(r.y * H), Math.max(8, Math.round(r.w * W)), Math.max(8, Math.round(r.h * H)));
+    const m = (await refs.match([bmp]))?.[0];
+    if (m && S.view === 'landscape') { pilot.observeLike(m, refs.packs(), S.pack, performance.now()); paintPackChip(); dset('like', refsDebug(x => x).replace(/<\/?b>/g, '')); }
+  } catch (e) { dlog('ai', 'reference check failed', e); likeAt = performance.now() + 4000; } finally { likeBusy = false; }
+}
+// The chip on the LANDSCAPE screen: Auto (and the pack it found), or the pack you chose.
+let packKey = '';
+function paintPackChip() {
+  const el = $('#pack-chip'), on = S.view === 'landscape' && screen === 'camera';
+  const p = S.pack === 'auto' ? pilot.pack : refs?.packById(S.pack);
+  const key = `${on}|${S.pack}|${p?.name || ''}`;
+  if (key === packKey) return;
+  packKey = key;
+  el.hidden = !on;
+  el.innerHTML = `${icon('album')}<span></span>`;
+  el.lastChild.textContent = S.pack === 'auto' ? (p ? `Auto · ${p.name}` : 'Auto') : p?.name || 'Auto';
+  el.setAttribute('aria-label', `Reference pack: ${el.lastChild.textContent}`);
+}
+$('#pack-chip').onclick = async () => {
+  const [R, U] = await Promise.all([loadRefsMod(), import('./refs-ui.js')]);
+  const pick = await U.choosePack(S.pack);
+  if (pick === 'manage') { openRefs(); return; }
+  if (!pick) return;
+  S.pack = pick; save('pack');
+  pilot.observeLike(pilot.match, R.packs(), S.pack, performance.now());
+  paintPackChip();
+};
+const openRefs = async () => { const [, U] = await withSpinner(Promise.all([loadRefsMod(), import('./refs-ui.js')])); U.openRefs({ show, back: () => (openLib(), undefined) }); };
 
 function roundRectPath(g, x, y, w, h, r) {
   r = Math.min(r, w / 2, h / 2);
@@ -1312,13 +1355,20 @@ function enterAuto(on) {
     framer.reset(); result = null; lastSend = 0;
     initVision().then(ok => { if (ok) warmModels(); });
     if (!needsMotionAsk || store.get('motionAsk', '') === 'granted') enableMotion(); // else the one-tap prompt offers it
+    if (S.view === 'landscape') warmModels();
   }
-  syncChips(); syncFrameTools();
+  paintPackChip(); syncChips(); syncFrameTools();
 }
 // The models a mode needs for its first shot, loaded ahead of it.
 function warmModels() {
   if (S.view === 'people') warmFace();
-  if (S.view === 'landscape' && !lowPower && !aesWarm) warmAesthetic().then(r => { aesWarm = !!r; });
+  if (S.view !== 'landscape') return;
+  if (!lowPower && !aesWarm) warmAesthetic().then(r => { aesWarm = !!r; });
+  loadRefsMod().then(R => {
+    if (S.pack !== 'auto' && !R.packById(S.pack)) { S.pack = 'auto'; save('pack'); } // that pack was deleted
+    pilot.observeLike(null, R.packs(), S.pack, performance.now()); paintPackChip();
+    if (R.refCount() && !lowPower && visionStatus() === 'ready') call('warmEmbed', {}, [], 60000).catch(() => {});
+  }).catch(e => dlog('ai', 'reference packs not available', e));
 }
 function toggleAutoShoot() {
   S.autoShoot = !S.autoShoot; save('autoShoot'); syncChips();
@@ -1535,6 +1585,11 @@ function lensFor() {
   if (!pl || pilot.type === 'none') return null;
   if (pilot.night || pilot.type === 'architecture') return 1;
   if (pilot.type === 'city') return 0.5;
+  // per kind of nature: big views wide; a path, a flower or a small subject at 1×
+  const nat = pilot.nature;
+  if (nat === 'forest' || nat === 'closeup') return 1;
+  if (nat === 'meadow' || nat === 'snow') return pl.subj ? 1 : 0.5;
+  if (nat === 'alpine' || nat === 'coast' || nat === 'desert') return pl.skyOpen > 0.12 ? 0.5 : null;
   return pl.skyOpen > 0.3 ? 0.5 : null; // an open view; a forest or a close-up keeps the lens it has
 }
 function autoLens(now) {
@@ -1542,6 +1597,7 @@ function autoLens(now) {
   if (lensAt && lastFastAt < lensAt) return false;
   const want = lensFor(), have = cam.lens === 'ultra' ? 0.5 : 1;
   if (!want || want === have) return false;
+  if (lensAt && now - lensAt < 6000 && pilot.type === 'landscape') return false; // the other lens can look like another kind of place: no back and forth
   lensAt = now;
   setLens(want);
   return true;
@@ -1641,7 +1697,7 @@ async function autoBurst(kind) {
     const how = await rateBurst(cands, kind, rois, b && { x: clamp(b.x / A, 0, 0.95), y: clamp(b.y, 0, 0.95), w: Math.min(1, b.w / A), h: Math.min(1, b.h) });
     const best = AutoPilot.pick(cands, kind), bs = cands[best], ms = Math.round(performance.now() - t1);
     const why = people && bs.faces && bs.eyes != null && bs.eyes < 0.5 ? 'Eyes closed — trying again' : null;
-    pilot.lastBurst = { at: t0, n: cands.length, best, buffered, ms, ...how, scores: cands.map(x => ({ live: x.score, sharp: Math.round(x.sharp), eyes: x.eyes == null ? null : +x.eyes.toFixed(2), aes: x.aes == null ? null : +x.aes.toFixed(2), out: !!x.out, total: x.total, ago: Math.round(t0 - x.t) })), rejected: why };
+    pilot.lastBurst = { at: t0, n: cands.length, best, buffered, ms, ...how, scores: cands.map(x => ({ live: x.score, sharp: Math.round(x.sharp), eyes: x.eyes == null ? null : +x.eyes.toFixed(2), aes: x.aes == null ? null : +x.aes.toFixed(2), like: x.like ?? null, out: !!x.out, total: x.total, ago: Math.round(t0 - x.t) })), rejected: why };
     dlog('auto', `burst check: ${ms} ms (${how.steps}) for ${cands.length} frames`);
     if (why) { pilot.onReject(performance.now(), why); cands.forEach(c => freeCanvas(c.canvas)); return; }
     const recs = [];
@@ -1670,8 +1726,13 @@ async function rateBurst(cands, kind, rois, box) {
     if (r?.some(f => f.model)) { what = 'eyes'; top.forEach((c, i) => Object.assign(c, { eyes: r[i].eyes, faces: r[i].faces, smile: r[i].smile })); }
     if (r && !r.some(f => f.faces)) { const e = await checkEyes(top[0].canvas).catch(() => null); if (e?.faces) Object.assign(top[0], { eyes: e.open, faces: e.faces }); } // no face in the cut-outs: look at the whole picture once
   } else if (kind === 'landscape' && aesWarm && !lowPower) {
-    const two = top.slice(0, 2), r = await aestheticAll(two.map(c => c.canvas), 900);
-    if (r) { what = 'aesthetic'; two.forEach((c, i) => (c.aes = r[i])); }
+    const r = await aestheticAll(top.map(c => c.canvas), 900);
+    if (r) { what = 'aesthetic'; top.forEach((c, i) => (c.aes = r[i])); }
+  }
+  // the same three frames against your references
+  if (viaAI && kind === 'landscape' && pilot.like != null && !lowPower) {
+    const id = pilot.pack.id, m = await refs.match(await Promise.all(top.map(c => toBitmap(c.canvas, 384))), 900).catch(() => null);
+    if (m) { what += ' + references'; top.forEach((c, i) => (c.like = m[i]?.packs[id] ?? null)); }
   }
   return { viaAI, eyesChecked: what === 'eyes', steps: `sharpness ${Math.round(tb - ta)} · ${what} ${Math.round(performance.now() - tb)}` };
 }
@@ -1694,7 +1755,7 @@ async function autoRec(canvas, type, meta, i = 0) {
   const edits = freshEdits();
   if (softEv) edits.exposure = Math.round(softEv * 50);
   edits.geo.straighten = pilot.straighten(type); // level horizons and walls, as an editable straighten
-  return { id: uid(), created: Date.now() + i, w: canvas.width, h: canvas.height, fav: false, albums: [], edits, smart: null, meta: shotMeta({ mode: 'auto', scene: type, ...meta }) };
+  return { id: uid(), created: Date.now() + i, w: canvas.width, h: canvas.height, fav: false, albums: [], edits, smart: null, meta: shotMeta({ mode: 'auto', scene: type, ...(pilot.kind === 'landscape' && pilot.pack ? { pack: pilot.pack.id } : {}), ...(type === 'landscape' && pilot.nature ? { nature: pilot.nature } : {}), ...meta }) };
 }
 function autoDone(rec, score) {
   lastShotId = rec.id;
@@ -1703,7 +1764,7 @@ function autoDone(rec, score) {
 }
 function showUndo() {
   const b = $('#auto-undo');
-  b.style.top = `${(parseFloat($('#zoom-pills').style.top) || stage.clientHeight - 200) - 50}px`; // just above the zoom buttons
+  b.style.top = `${(parseFloat($('#zoom-pills').style.top) || stage.clientHeight - 200) - ($('#pack-chip').hidden ? 50 : 90)}px`; // just above the zoom buttons (and the pack chip)
   b.hidden = false;
   clearTimeout(undoTimer);
   undoTimer = setTimeout(() => (b.hidden = true), 6000);
@@ -1714,8 +1775,12 @@ $('#auto-undo').onclick = async () => {
   const id = lastShotId; lastShotId = null;
   if (!id) return;
   await saveQueue; // it may still be saving
+  const scenery = pilot.kind === 'landscape', pack0 = pilot.pack?.id || null;
+  const shot = scenery && refs?.refCount() && !lowPower ? await getPreview(id).catch(() => null) : null;
   try { await deletePhotos([id]); await refreshThumb(); } catch { /* already gone */ }
   pilot.onUndo(performance.now());
+  // that look counts a little against views like it (only its fingerprint is kept)
+  if (shot) decodeImage(shot, 1e6).then(im => refs.learnNo(im, pack0)).catch(e => dlog('ai', 'could not learn from the deleted photo', e));
 };
 
 // Debug panel (Settings › AUTO debug info): what AUTO sees and why it did or didn't shoot.
@@ -1731,15 +1796,24 @@ function paintAutoDebug(now) {
   const pl = r?.place, L = pilot.lastBurst, deg = v => (v == null ? '–' : `${v.toFixed(0)}°`);
   const lines = [
     `<b>${S.view.toUpperCase()}</b> · AI ${visionStatus()}${r?.basic ? ' (rule-based)' : ''} · ${Math.round(anaMs)} ms/frame · zoom ${cam.zoom.toFixed(2)}× (${cam.lens === 'ultra' ? 'ultra-wide ' : ''}lens ${(cam.hasHwZoom ? cam.hw : 1).toFixed(2)} × crop ${cam.digital.toFixed(2)})`,
-    `scene <b>${pilot.type}</b> ${sceneName(pilot.type, pilot.count) ? '(' + sceneName(pilot.type, pilot.count) + ')' : ''} · confidence ${pilot.conf.toFixed(2)}${pilot.type !== 'none' ? ` · locked ${((now - pilot.lockedAt) / 1000).toFixed(1)} s` : ''} · ` + top.map(([k, v]) => `${k} ${v.toFixed(2)}`).join(' · '),
+    `scene <b>${pilot.type}</b> ${sceneName(pilot.type, pilot.count, pilot.nature) ? '(' + sceneName(pilot.type, pilot.count, pilot.nature) + ')' : ''} · confidence ${pilot.conf.toFixed(2)}${pilot.type !== 'none' ? ` · locked ${((now - pilot.lockedAt) / 1000).toFixed(1)} s` : ''} · ` + top.map(([k, v]) => `${k} ${v.toFixed(2)}`).join(' · '),
     r ? `frame: ${r.people ?? 0} people · luma ${Math.round(r.luma ?? 0)} · motion ${(r.motion ?? 0).toFixed(1)} · sharp ${r.sharp ?? '–'}${r.horizon ? ` · horizon ${r.horizon.y.toFixed(2)} / ${r.horizon.angle.toFixed(1)}°` : ''} · camera ${deg(elev == null ? null : cam.facing === 'user' ? -elev : elev)}`
-      + (r.light ? ` · face ${r.light.face} / behind ${r.light.back ?? '–'}` : '') + (pl ? ` · urban ${pl.urban} green ${pl.green.toFixed(2)} sky ${pl.skyOpen.toFixed(2)} lines ${pl.vp?.s ?? 0}${r.block ? ` · ${r.block.what} in the way` : ''}` : '') : 'frame: —',
+      + (r.light ? ` · face ${r.light.face} / behind ${r.light.back ?? '–'}` : '') + (pl ? ` · urban ${pl.urban} green ${pl.green.toFixed(2)} sky ${pl.skyOpen.toFixed(2)} lines ${pl.vp?.s ?? 0}${r.block ? ` · ${r.block.what} in the way` : ''}${pl.subj ? ` · subject ${pl.subj.what} at ${(pl.subj.x / (F.w / F.h)).toFixed(2)}` : ''}${pl.snow?.share > 0.2 ? ` · snow ${pl.snow.luma}` : ''}${pl.sun ? ' · sun in view' : ''}${pl.haze ? ' · hazy' : ''} · ${Object.entries(pl.natures || {}).filter(e => e[1] >= 0.1).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(' ')}` : '') : 'frame: —',
     d?.parts ? `<b>score ${d.score}</b> · ` + Object.keys(d.weights).map(k => `${k} ${Math.round((d.parts[k] ?? 1) * d.weights[k])}/${d.weights[k]}`).join(' · ') + (moment.length ? ` · buffer ${moment.length}` : '') : '',
+    pilot.kind === 'landscape' ? refsDebug(esc2) : '',
     d ? 'stops ' + d.gates.map(g => `<span class="${g.ok ? 'yes' : 'no'}">${g.ok ? '✓' : '✗'}${g.id}${g.info ? ' ' + esc2(g.info) : ''}</span>`).join('  ') : '',
     d ? `decision: ${d.fire || counting?.auto ? 'SHOOT — ' + esc2(d.fire ? d.why : pilot.lastFire?.why) : S.autoShoot ? (d.fail ? 'waiting — ' + esc2(d.why) : esc2(d.why)) : 'auto-shoot off'}${d.unsure ? ' · below 70 for 5 s → tap to shoot' : ''}` : '',
-    L ? `last shot: <b>burst check: ${L.ms} ms</b> (${L.steps}) · best of ${L.n}${L.buffered ? ` (${L.buffered} buffered)` : ''} → ${L.rejected ? 'rejected: ' + esc2(L.rejected) : 'kept #' + (L.best + 1)}` + (L.scores.length ? ' · ' + L.scores.filter(x => !x.out).map(x => `${x.total}(${x.live}${x.eyes != null ? ' e' + x.eyes : ''}${x.aes != null ? ' a' + x.aes : ''})`).join(' ') : '') : 'last shot: —',
+    L ? `last shot: <b>burst check: ${L.ms} ms</b> (${L.steps}) · best of ${L.n}${L.buffered ? ` (${L.buffered} buffered)` : ''} → ${L.rejected ? 'rejected: ' + esc2(L.rejected) : 'kept #' + (L.best + 1)}` + (L.scores.length ? ' · ' + L.scores.filter(x => !x.out).map(x => `${x.total}(${x.live}${x.eyes != null ? ' e' + x.eyes : ''}${x.aes != null ? ' a' + x.aes : ''}${x.like != null ? ' l' + x.like : ''})`).join(' ') : '') : 'last shot: —',
   ];
-  el.innerHTML = lines.join('\n');
+  el.innerHTML = lines.filter(Boolean).join('\n');
+}
+// Which pack is active, how much the view looks like it, and the nearest references.
+function refsDebug(esc2) {
+  if (!refs?.refCount()) return 'references: none yet (Library › ⋯ › Reference photos)';
+  if (lowPower) return 'references: off in low power';
+  const p = pilot.pack, m = pilot.match, near = p && m?.near[p.id], list = p ? refs.refsOf(p.id) : [];
+  return `pack <b>${esc2(p?.name || 'none')}</b>${S.pack === 'auto' ? ' (auto)' : ''} · <b>like ${pilot.like ?? '–'}</b>` + (m ? ` · ${refs.packs().filter(q => m.packs[q.id] != null).map(q => `${esc2(q.name)} ${m.packs[q.id]}`).join(' · ')}` : '')
+    + (near ? `\nnearest: ${near.map(n => { const i = list.findIndex(r => r.id === n.id); return `${esc2(list[i]?.name || '#' + (i + 1))} ${n.s}`; }).join(' · ')}` : '');
 }
 
 // ============================================================ capture
@@ -2024,12 +2098,12 @@ function show(name) {
   const leavingCamera = screen === 'camera' && name !== 'camera';
   screen = name;
   if (leavingCamera) stopCamera();
-  if (name === 'camera') { if (pendingReload) { location.reload(); return; } startCamera(); refreshThumb(); }
+  if (name === 'camera') { packKey = ''; paintPackChip(); if (pendingReload) { location.reload(); return; } startCamera(); refreshThumb(); }
 }
 
 // ============================================================ settings sheet
 const LICENSES = [
-  ['MediaPipe Tasks Vision (pose, face, object, person segmentation, Magic Touch cut-out model)', 'Apache License 2.0 · Google LLC'],
+  ['MediaPipe Tasks Vision (pose, face, object, person segmentation, Magic Touch cut-out model, MobileNet-V3 image embedder)', 'Apache License 2.0 · Google LLC'],
   ['TensorFlow.js core, CPU backend and TFLite runtime', 'Apache License 2.0 · Google LLC'],
   ['NIMA aesthetic model (MobileNet), idealo/image-quality-assessment via litert-community', 'Apache License 2.0'],
   ['qrcode-generator', 'MIT License · Kazuhiko Arase'],

@@ -49,10 +49,11 @@ export let skippedPhotos = 0;
 export async function* exportBackup(onProgress) {
   const photos = await listPhotos();
   const albums = await kvGet('albums', []), presets = await kvGet('presets', []);
+  const refs = await import('./refs.js').then(m => m.exportRefs()).catch(() => null); // reference packs (fingerprints)
   const day = stamp().slice(0, 8);
   let zip = new ZipWriter(), manifest = [], part = 1, done = 0;
   const finish = async last => {
-    const meta = { format: 'lens-backup', version: 1, app: 'Lens', created: Date.now(), part, last, photos: manifest, albums, presets };
+    const meta = { format: 'lens-backup', version: 1, app: 'Lens', created: Date.now(), part, last, photos: manifest, albums, presets, ...(last && refs ? { refs } : {}) };
     zip.add('lens.json', enc.encode(JSON.stringify(meta, null, 1)));
     const name = `Lens-backup-${day}${part > 1 || !last ? `-part${part}` : ''}.zip`;
     return new File([zip.blob()], name, { type: 'application/zip' });
@@ -131,5 +132,6 @@ export async function importBackup(file, existingIds, onProgress) {
   const presets = await kvGet('presets', []);
   for (const p of meta.presets || []) if (!presets.some(x => x.id === p.id)) presets.push(p);
   await kvSet('presets', presets);
+  if (meta.refs) await import('./refs.js').then(m => m.importRefs(meta.refs)).catch(() => {});
   return { added, skipped, needsPreview: meta.photos.filter(p => !p.files.preview).map(p => p.id) };
 }

@@ -5,6 +5,7 @@
 // shoots at 80+, or when the score has peaked (70+) and held for 0.3 s.
 // No DOM here: app.js feeds it and acts on it.
 import { SCENE_MODE, AUTO_TYPES, VP_MIN, leadFit } from './score.js';
+import { NATURE } from './nature.js';
 
 export const CONF_MIN = 0.35;    // below this AUTO doesn't know what it's looking at: never shoots
 const STEADY_MS = 500;           // phone still this long = full steadiness marks
@@ -20,7 +21,8 @@ const LOOK_MS = 1200;            // a mode never shoots in its first moments
 const clamp01 = v => Math.max(0, Math.min(1, v));
 const lc = t => (/^[A-Z][A-Z]/.test(t) ? t : t.charAt(0).toLowerCase() + t.slice(1)); // "AI loading" keeps its capitals
 
-export function sceneName(type, count) {
+export function sceneName(type, count, nature = null) {
+  if (type === 'landscape' && NATURE[nature]) return NATURE[nature];
   if (type === 'person') return '1 person';
   if (type === 'couple') return '2 people';
   if (type === 'group') return `${Math.max(3, count || 3)} people`;
@@ -85,16 +87,52 @@ const PEOPLE = {
   pick: { live: 0.3, sharp: 0.3, eyes: 0.32, smile: 0.08, aes: 0 },
 };
 
+// Looks like your reference photos: 15 of the 100 points, taken mostly from level and
+// steady. Without references (or before the first comparison) nothing changes.
+const LIKE = 15;
+function withLike(W, me) {
+  if (me.like == null) return W;
+  const o = { ...W };
+  let left = LIKE;
+  for (const [k, n] of [['level' in o ? 'level' : 'straight', 7], ['steady', 5], ['framing', 2], ['focus', 1], ['framing', LIKE]]) {
+    const t = Math.min(n, left, Math.max(0, (o[k] || 0) - 4)); if (t > 0) { o[k] -= t; left -= t; }
+  }
+  o.like = LIKE - left;
+  return o;
+}
+
 // ============================================================ LANDSCAPE (nature and cities)
+// What matters differs per kind of nature (each adds up to 100). No kind yet = the general one.
+const NATURE_W = {
+  alpine: { framing: 22, level: 14, focus: 12, thirds: 10, sky: 8, exposure: 10, steady: 10, ground: 6, layers: 8 },
+  forest: { framing: 20, level: 14, focus: 14, exposure: 12, steady: 16, lead: 24 },
+  coast: { framing: 20, level: 26, focus: 10, thirds: 16, sky: 10, exposure: 10, steady: 8 },
+  desert: { framing: 22, level: 14, focus: 12, lead: 14, warm: 8, thirds: 8, exposure: 12, steady: 10 },
+  snow: { framing: 24, level: 16, focus: 12, thirds: 10, exposure: 18, steady: 10, ground: 4, sky: 6 },
+  meadow: { framing: 22, level: 14, focus: 12, subject: 14, thirds: 10, sky: 8, exposure: 10, steady: 10 },
+  closeup: { framing: 26, focus: 26, soft: 18, exposure: 14, steady: 16 },
+};
+const NATURE_KEYS = Object.keys(NATURE_W);
+const TILT_MAX = 16, TILT_MAX_DAY = 32; // one building: tipped back further than this, walls fall over
 const LANDSCAPE = {
   types: AUTO_TYPES.landscape, looking: 'Looking for the view…',
-  weights: type => (type === 'landscape'
-    ? { framing: 24, level: 18, focus: 12, thirds: 10, sky: 10, exposure: 10, steady: 10, ground: 6 }
-    : { framing: 22, straight: 22, focus: 14, steady: 14, lines: 12, exposure: 10, sky: 6 }),
+  weights: (type, n, me) => withLike(type === 'landscape'
+    ? NATURE_W[me.nature] || { framing: 24, level: 18, focus: 12, thirds: 10, sky: 10, exposure: 10, steady: 10, ground: 6 }
+    : { framing: 22, straight: 22, focus: 14, steady: 14, lines: 12, exposure: 10, sky: 6 }, me),
   parts(P, c, r, me) {
     const pl = r?.place || {}, A = c.A || 0.75, hz = r?.horizon, night = me.night;
+    if (me.like != null) { P.like = me.like; me.tips.like = `Not much like your ${me.pack.name} photos yet`; }
     P.sky = night ? 0.85 : clamp01(1 - ((pl.skyClip ?? 0) - 0.05) / 0.22);
     if (night) P.exposure = 0.85;
+    const kind = r && this.types.includes(me.type) && me.type === 'landscape' ? me.nature : null;
+    // into the sun, or light through leaves: a small bright patch high up is the picture, not a mistake
+    if (!night && pl.sun) { P.sky = 1; P.exposure = Math.max(P.exposure, c.luma < 40 ? 0.6 : 1); }
+    // snow is judged on the snow itself: white is right, grey isn't
+    if (kind === 'snow' && pl.snow?.share > 0.2) {
+      const s = pl.snow;
+      P.exposure = clamp01((s.luma - 145) / 55) * (1 - 0.7 * clamp01((s.clip - 0.45) / 0.4));
+      me.tips.exposure = s.luma < 185 ? 'Snow looks grey — raise the brightness' : 'Snow is too bright — lower the brightness';
+    }
     // level: the motion sensor, else a straight horizon in the picture
     const off = c.levelKnown ? Math.abs(c.roll) : hz?.line ? Math.abs(hz.angle) : 0.5;
     P.level = clamp01(1 - (off - 0.8) / 4);
@@ -103,13 +141,31 @@ const LANDSCAPE = {
       P.thirds = clamp01(1 - (d - 0.05) / 0.14);
       const goal = Math.abs(y - 1 / 3) < Math.abs(y - 2 / 3) ? 1 / 3 : 2 / 3;
       me.tips.thirds = y > goal ? 'Tilt down a little' : 'Tilt up a little'; // horizon moves up in the picture when the phone tilts down
+      if (pl.mirror && kind !== 'alpine') { P.thirds = Math.max(P.thirds, clamp01(1 - (Math.abs(y - 0.5) - 0.04) / 0.1)); } // a reflection: the shore in the middle is right too
+      // a peak needs its foreground: skyline in the upper part
+      if (kind === 'alpine') { P.thirds = clamp01(1 - (y - 0.45) / 0.2); me.tips.thirds = 'Tilt down for more foreground'; }
     } else P.thirds = 0.8;
     P.ground = pl.fg == null ? 0.8 : clamp01(0.45 + pl.fg * 0.6);
+    if (kind) {
+      const third = x => clamp01(1 - (Math.min(Math.abs(x - 1 / 3), Math.abs(x - 2 / 3)) - 0.05) / 0.14);
+      P.layers = clamp01(0.4 + 0.45 * (pl.layers ?? 0.5) + 0.4 * Math.min(1, pl.fg ?? 0.5)); me.tips.layers = 'Get something in front: rocks, a path, an animal';
+      // a path runs to the light at its end: near the centre, or on a third
+      const sp = pl.spot, vp = pl.vp?.s >= VP_MIN ? pl.vp : null, at = sp?.s > 0.45 ? sp.x / A : vp ? vp.x / A : null;
+      if (kind === 'desert') { P.lead = vp ? 0.6 + 0.4 * leadFit(vp.x / A) : 0.75; P.warm = clamp01(0.55 + (pl.warm ?? 0) * 2.5); me.tips.warm = 'Low sun makes it glow: early or late in the day'; }
+      else P.lead = at == null ? 0.7 : 0.6 + 0.4 * leadFit(at);
+      me.tips.lead = at == null ? 'Look for a path or light to lead in' : at < 0.5 ? 'Turn left a little' : 'Turn right a little';
+      P.subject = !pl.subj ? 0.6 : 0.45 + 0.55 * third(pl.subj.x / A); me.tips.subject = !pl.subj ? 'Find a tree, a cabin or an animal' : 'Put it off-centre';
+      P.soft = clamp01(0.5 + (pl.soft ?? 0.4) * 0.8); me.tips.soft = 'Get a little closer';
+      if (kind === 'forest') me.tips.level = 'Straighten the trees';
+    }
     // walls: straight up, not leaning sideways and not falling together because the phone is tipped back
     const lean = c.levelKnown ? Math.abs(c.roll) : (pl.longV ?? 0) > 0.1 ? Math.abs(r?.vTilt ?? 0) : 0.5;
     const tip = c.levelKnown ? Math.abs(c.pitch) : Math.abs(pl.conv ?? 0) * 1.5;
-    P.straight = Math.min(clamp01(1 - (lean - 0.8) / 4.5), Math.max(0.35, clamp01(1 - (tip - 6) / 20)));
-    me.tips.straight = lean > 1.6 ? 'Straighten up' : 'Hold the phone upright';
+    // one lit tower or church at night, shot from below: no soft floor, it only gets better by stepping back
+    const lone = me.type === 'architecture', max = night ? TILT_MAX : TILT_MAX_DAY;
+    P.straight = Math.min(clamp01(1 - (lean - 0.8) / 4.5), Math.max(lone && night ? 0 : 0.35, clamp01(1 - (tip - 6) / (lone && night ? 14 : 20))));
+    me.tipped = lone && tip > max ? tip : 0;
+    me.tips.straight = me.tipped ? 'Step back and hold the phone upright' : lean > 1.6 ? 'Straighten up' : 'Hold the phone upright';
     // symmetry for a facade that has it; else where the street or river leads
     if (pl.axis != null) {
       const x = pl.axis / A;
@@ -121,6 +177,7 @@ const LANDSCAPE = {
   },
   stops(gate, c, r, me, P, sofar, score) {
     const bad = ['level', 'straight'].filter(k => k in me.W && P[k] < 0.3)[0];
+    gate('tilt', !me.tipped, me.tips.straight, `${Math.round(me.tipped)}°`); // no time limit on this one
     gate('coach', !me.coach(bad, c.now, !!sofar), me.tips[bad] || '', bad || '');
     // passers-by and cars: wait for a gap, but not for ever
     const b = r?.block;
@@ -131,13 +188,33 @@ const LANDSCAPE = {
     const over = me.blockAt && c.now - me.blockAt > CLEAR_MS, filled = b?.what === 'person' && b.size > 0.3;
     gate('clear', !b || (over && !filled), filled ? 'Swipe to PEOPLE for this one' : 'Waiting for a gap', b ? `${b.what} ${b.why} ${Math.round(b.size * 100)}%${over ? ' · waited 5 s' : ''}` : '');
   },
-  pick: { live: 0.35, sharp: 0.4, eyes: 0, smile: 0, aes: 0.25 },
+  pick: { live: 0.2, sharp: 0.3, eyes: 0, smile: 0, aes: 0.3, like: 0.2 },
 };
 const KINDS = { people: PEOPLE, landscape: LANDSCAPE };
 
 export class AutoPilot {
   constructor(kind = 'people') { this.kind = kind; this.reset(0); }
   get K() { return KINDS[this.kind]; }
+  // How much the view looks like the active pack's references (null = nothing to compare).
+  get like() { return this.pack && this.likes && performance.now() - this.likeT < 4000 ? this.likes[this.pack.id] ?? null : null; }
+
+  // One comparison with the reference packs, about once a second. packs = the user's packs,
+  // choice = a pack's id or 'auto'. On auto the closest pack takes over once it has led for
+  // about a second, by a clear margin, so it never flickers.
+  observeLike(m, packs, choice, now) {
+    const has = packs.filter(p => m?.packs?.[p.id] != null);
+    if (m) { this.likes = m.packs; this.likeT = now; this.match = m; }
+    const set = p => { this.packCand = null; if (p?.id !== this.pack?.id || p?.kind !== this.pack?.kind) { this.pack = p; this.packAt = now; } };
+    this.packPicked = choice !== 'auto';
+    if (choice !== 'auto') { set(packs.find(p => p.id === choice) || null); return; }
+    const best = has.slice().sort((a, b) => m.packs[b.id] - m.packs[a.id])[0];
+    if (!best) { if (!this.pack || !packs.includes(this.pack)) set(null); return; }
+    const mine = this.pack && packs.includes(this.pack) ? m.packs[this.pack.id] ?? 0 : -1;
+    if (best.id === this.pack?.id) { this.packCand = null; return; }
+    if (mine >= 0 && m.packs[best.id] < mine + 0.05) { this.packCand = null; return; }
+    if (this.packCand?.id !== best.id) this.packCand = { id: best.id, t: now };
+    else if (now - this.packCand.t > 850) set(best);
+  }
   looked(now) { return (this.sawP > 0 && this.sawO > 0) || now - this.since > 7000; }
 
   setKind(kind, now) { this.kind = KINDS[kind] ? kind : 'people'; this.reset(now); }
@@ -154,7 +231,7 @@ export class AutoPilot {
     this.flash = null; // short message after a shot / rejection
     this.eyes = null; this.decision = null; this.frames = 0;
     this.tips = {}; this.coachAt = 0; this.coachOk = 0; this.near = 0; this.gap = 0;
-    this.blockAt = 0; this.blockSeen = -1e9; this.night = false; this.nightN = 0; this.sawP = this.sawO = 0; this.said = null; this.turnAt = 0; this.flatAt = 0;
+    this.blockAt = 0; this.blockSeen = -1e9; this.night = false; this.nightN = 0; this.nature = null; this.natures = {}; this.natCand = null; this.natN = 0; this.hazeAt = 0; this.hazeSaid = -1e9; this.tipped = 0; this.pack = null; this.likes = null; this.likeT = -1e9; this.match = null; this.packCand = null; this.sawP = this.sawO = 0; this.said = null; this.turnAt = 0; this.flatAt = 0;
   }
   eyesFresh(now) { return !!this.eyes && now - this.eyes.t < 900; }
 
@@ -190,6 +267,7 @@ export class AutoPilot {
     this.conf = this.type === 'none' ? 0 : Math.round(Math.min(1, same.reduce((t, k) => t + this.ema[k], 0)) * 100) / 100;
     if (this.kind === 'people') this.count = res.scene.count || this.count;
     if (this.kind === 'landscape') { this.nightN = Math.max(-3, Math.min(3, (this.nightN || 0) + (res.night ? 1 : -1))); if (Math.abs(this.nightN) === 3) this.night = this.nightN > 0; }
+    if (this.kind === 'landscape') this.seeNature(res.place, now);
     if (res.ran?.pose) this.sawP = now; if (res.ran?.objects) this.sawO = now;
     // tilt seen over the last ~4 s (median), so one odd frame can't skew the straighten
     const h = res.horizon;
@@ -199,6 +277,21 @@ export class AutoPilot {
       this.sharp.push({ t: now, v: res.sharp });
       while (this.sharp.length && now - this.sharp[0].t > 3000) this.sharp.shift();
     }
+  }
+
+  // Which kind of nature: the pack's kind when the view matches it (or you chose that pack),
+  // else the measurements, smoothed, and only after three frames in a row.
+  seeNature(pl, now) {
+    if (!pl?.natures) return;
+    for (const k of NATURE_KEYS) this.natures[k] = (this.natures[k] || 0) + 0.35 * ((pl.natures[k] || 0) - (this.natures[k] || 0));
+    const top = NATURE_KEYS.reduce((a, b) => (this.natures[b] > this.natures[a] ? b : a));
+    let want = this.natures[top] >= 0.3 ? top : null;
+    const pk = this.pack && NATURE_W[this.pack.kind] ? this.pack.kind : null;
+    if (pk && want !== 'closeup' && (this.packPicked || (this.like ?? 0) >= 0.35)) want = pk;
+    if (want === this.nature) { this.natCand = null; this.natN = 0; }
+    else { this.natN = this.natCand === want ? this.natN + 1 : 1; this.natCand = want; if (this.natN >= (this.nature ? 3 : 2)) { this.nature = want; this.natCand = null; this.natN = 0; } }
+    // a veil over the whole picture that stays: a fingerprint on the lens
+    if (pl.haze) this.hazeAt ||= now; else this.hazeAt = 0;
   }
 
   // Degrees to rotate a photo of this scene so it comes out level (0 = leave it).
@@ -228,8 +321,9 @@ export class AutoPilot {
     P.focus = clamp01((sharpNow / sharpRef - 0.45) / 0.45) * (sharpNow >= sharpMin ? 1 : 0.3);
     const L = c.luma, clip = c.clipHi ?? 0;
     P.exposure = (L < 28 ? 0 : L < 70 ? (L - 28) / 42 : L <= 185 ? 1 : L <= 232 ? (232 - L) / 47 : 0) * (1 - clamp01((clip - 0.05) / 0.25));
+    if (!people) this.tips = {};
     P.steady = Math.min(clamp01(c.steadyMs / STEADY_MS), clamp01(1.25 - motion / stillMax));
-    const W = this.W = K.weights(type, this.count);
+    const W = this.W = K.weights(type, this.count, this);
     K.parts(P, c, r, this);
     let score = 0;
     for (const k in W) score += W[k] * (P[k] ?? 1);
@@ -245,7 +339,9 @@ export class AutoPilot {
     gate('ai', c.aiReady && !r?.basic, c.aiFailed ? 'Tap to shoot' : 'AI loading…');
     gate('subject', type !== 'none' && !!c.target, type === 'none' ? K.looking : 'Finding the best framing…');
     gate('confident', this.conf >= CONF_MIN, 'Not sure what this is yet', this.conf.toFixed(2));
-    gate('light', L >= dark && L <= 240 && clip < 0.45, L < dark ? 'Too dark — find some light' : 'Too bright', `luma ${Math.round(L)}${this.night ? ' · night' : ''}`);
+    // white snow and a sun in the picture are bright on purpose
+    const bright = !people && ((this.nature === 'snow' && type === 'landscape') || r?.place?.sun);
+    gate('light', L >= dark && (bright ? L <= 252 : L <= 240 && clip < 0.45), L < dark ? 'Too dark — find some light' : 'Too bright', `luma ${Math.round(L)}${this.night ? ' · night' : ''}`);
     gate('zoom', !c.zooming, 'Zooming…');
     const need = this.night ? 700 : 250;
     gate('steady', c.steadyMs >= need && motion < stillMax * 1.5, c.steadyMs < need ? 'Hold still' : 'Waiting for less movement', `${Math.round(Math.min(c.steadyMs, 9999))} ms · motion ${Math.min(motion, 99).toFixed(1)}`);
@@ -277,7 +373,7 @@ export class AutoPilot {
     const unsure = now - Math.max(this.goodAt, this.since) > UNSURE_MS;
 
     // ---- the label: what AUTO sees · the one thing that would help most
-    const name = sceneName(type, this.count);
+    const name = sceneName(type, this.count, this.nature);
     if (P.turn != null && P.turn < 0.8) this.turnAt ||= now; else this.turnAt = 0; // a pose tip is an offer: shown for a few seconds only
     const loss = k => W[k] * (1 - (P[k] ?? 1));
     const weakest = Object.keys(W).filter(k => (P[k] ?? 1) < 0.8 && !(k === 'turn' && now - this.turnAt > 4000)).sort((a, b) => loss(b) - loss(a))[0];
@@ -290,6 +386,11 @@ export class AutoPilot {
     else if (fail) text = ['light', 'subject'].includes(fail.id) ? fail.why : fail.id === 'ready' && !c.autoShoot ? `${name} · tap to shoot` : name ? `${name} · ${lc(fail.why)}` : fail.why;
     else if (score >= GOOD) text = c.autoShoot ? `${name} · hold still` : `${name} · ready — tap to shoot`, ok = !c.autoShoot;
     else text = `${name} · ${lc(tip)}`;
+    // a smudge spoils every photo: say so for a few seconds, at most once a minute
+    if (this.hazeAt && now - this.hazeAt > 1500 && c.aiReady && !(this.flash && now < this.flash.until)) {
+      if (now - this.hazeSaid > 60000) this.hazeSaid = now;
+      if (now - this.hazeSaid < 4000) { text = 'Wipe the lens'; ok = false; }
+    }
     // a hint stays long enough to read
     if (this.said && this.said.text !== text && now - this.said.t < 700 && !ok && !(this.flash && now < this.flash.until) && fail?.id !== 'ready') { text = this.said.text; ok = this.said.ok; }
     else if (this.said?.text !== text) this.said = { text, ok, t: now };
@@ -304,7 +405,7 @@ export class AutoPilot {
     const w = KINDS[kind].pick, maxSharp = Math.max(1e-6, ...cands.map(x => x.sharp || 0));
     for (const x of cands) {
       const eyes = x.faces && x.eyes != null ? x.eyes : 0.6, aes = x.aes != null ? clamp01((x.aes - 3.5) / 3) : 0.4;
-      x.total = +(x.out ? 0 : w.live * (x.score / 100) + w.sharp * ((x.sharp || 0) / maxSharp) + w.eyes * eyes + w.smile * (x.smile || 0) + w.aes * aes).toFixed(3);
+      x.total = +(x.out ? 0 : w.live * (x.score / 100) + w.sharp * ((x.sharp || 0) / maxSharp) + w.eyes * eyes + w.smile * (x.smile || 0) + w.aes * aes + (w.like || 0) * (x.like ?? 0.5)).toFixed(3);
     }
     return cands.reduce((b, x, i) => (x.total > cands[b].total ? i : b), 0);
   }

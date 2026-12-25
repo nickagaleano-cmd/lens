@@ -34,7 +34,7 @@ export const COLOR = [
 export const GRADE_WHEELS = [['sh', 'shs', 'Shadows'], ['mh', 'mhs', 'Midtones'], ['hi', 'his', 'Highlights'], ['gh', 'ghs', 'Global']];
 export const SPLIT = [['split.bal', 'Balance', -100, 100], ['split.blend', 'Blending', 0, 100]];
 export const DETAIL = [
-  ['texture', 'Texture', -100, 100], ['clarity', 'Clarity', -100, 100], ['dehaze', 'Dehaze', -100, 100],
+  ['texture', 'Texture', -100, 100], ['clarity', 'Clarity', -100, 100], ['dehaze', 'Dehaze', -100, 100], ['glow', 'Glow', 0, 100],
   ['sharpness', 'Sharpen', 0, 100], ['nr', 'Noise reduction', 0, 100],
 ];
 export const EFFECTS = [['vignette', 'Vignette', -100, 100], ['grain', 'Grain', 0, 100], ['fade', 'Fade', 0, 100]];
@@ -45,8 +45,8 @@ export const SECTION_KEYS = {
   color: ['warmth', 'tint', 'saturation', 'vibrance', 'hsl'],
   grade: ['split'],
   masks: ['masks'],
-  detail: ['texture', 'clarity', 'dehaze', 'sharpness', 'nr'],
-  effects: ['vignette', 'grain', 'fade', 'fx', 'bokeh'],
+  detail: ['texture', 'clarity', 'dehaze', 'glow', 'sharpness', 'nr'],
+  effects: ['vignette', 'grain', 'fade', 'fx', 'bokeh', 'streak', 'gmap', 'halation', 'dither'],
   portrait: ['bokeh', 'bgExp'],
 };
 export const PORTRAIT = [['bokeh', 'Background blur', 0, 100], ['bgExp', 'Background light', -100, 100]];

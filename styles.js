@@ -6,7 +6,9 @@
 // editable; the exact amounts added are remembered, so strength can be
 // changed and the style removed without touching the user's own tweaks.
 import { clamp, uid } from './util.js';
-import { HSL_COLORS } from './gl.js';
+import { HSL_COLORS, MASK_ADJ, curveSamples } from './gl.js';
+
+const FULL_NOTE = 'left out a local adjustment (all 4 mask places are in use)';
 
 export const STYLES = [
   { id: 'natural', name: 'Natural', desc: 'Balanced exposure, true colours' },
@@ -19,11 +21,25 @@ export const STYLES = [
   { id: 'film', name: 'Warm Film', desc: 'Warm tones, gentle fade, fine grain' },
   { id: 'bw', name: 'Black & White', desc: 'Rich contrast, tuned to this photo' },
   { id: 'lowlight', name: 'Low Light', desc: 'Lift shadows, less noise, clean blacks' },
+  { id: 'forest', name: 'Forest Glow', desc: 'Dark path, glowing leaves and light, greens towards gold' },
+  { id: 'alpine', name: 'Alpine Soft', desc: 'Soft and slightly faded, olive-gold greens, pale sky' },
+  { id: 'snow', name: 'Snow White', desc: 'White snow without a blue cast, crisp peak' },
+  { id: 'xmas', name: 'Christmas Night', desc: 'Deep blacks, lit facades, warm gold, glowing lights' },
+  { id: 'streaks', name: 'Motion Streaks', desc: 'Tap what moves: long light streaks, blue-purple and yellow' },
 ];
+// The style that fits what's in the photo (its nature type, its reference pack's kind or a town at night), or null.
+const FITS = { forest: 'forest', alpine: 'alpine', meadow: 'alpine', snow: 'snow' };
+export function suggestStyle({ nature = null, pack = null, P = null, A = null } = {}) {
+  if (P && P.p50 < 0.26 && P.warmLight > 0.004 && P.warmLight < 0.35 && (pack === 'city' || (A?.place?.urban ?? 0) > 0.45)) return 'xmas';
+  if (P && P.p50 < 0.1) return null; // the daylight looks need light
+  if (FITS[pack]) return FITS[pack];
+  if (nature) return FITS[nature] || null;
+  return (A?.place?.urban ?? 1) < 0.4 && !A?.people?.some(p => p.box.w * p.box.h > 0.06) ? FITS[A.place.nature] || null : null;
+}
 export const styleName = id => STYLES.find(s => s.id === id)?.name ?? id;
 
 // Slider ranges, so added amounts never push a slider past its end.
-const RANGE = { sharpness: [0, 100], nr: [0, 100], grain: [0, 100], fade: [0, 100], bokeh: [0, 100] };
+const RANGE = { glow: [0, 100], halation: [0, 100], dither: [0, 100], sharpness: [0, 100], nr: [0, 100], grain: [0, 100], fade: [0, 100], bokeh: [0, 100] };
 const rangeOf = k => RANGE[k] || [-100, 100];
 const BAND = Object.fromEntries(HSL_COLORS.map((c, i) => [c.id, i]));
 const BAND_HUE = [0, 30, 60, 120, 180, 225, 275, 320];
@@ -55,6 +71,34 @@ export function measure(canvas) {
     if (L > 0.2 && L < 0.85 && s < 0.28) { r += R; g += G; b += B; n++; }
     if (L > 0.55 && R > B * 1.35) warmLight++;
   }
+  // snow: the brighter half of the pale, colourless (or faintly blue) pixels
+  const SN = new Float64Array(256), SC = new Float64Array(256 * 3); let snowN = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const R = d[i], G = d[i + 1], B = d[i + 2], mx = Math.max(R, G, B), mn = Math.min(R, G, B), L = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+    if (L < 90 || (mx - mn) / mx > 0.3 || R > B * 1.12 || (i / 4 / W) < H * 0.3) continue; // the top third is mostly sky
+    const k = L | 0; SN[k]++; SC[k * 3] += R; SC[k * 3 + 1] += G; SC[k * 3 + 2] += B; snowN++;
+  }
+  let snow = null;
+  if (snowN > total * 0.06) {
+    let n2 = 0, s = [0, 0, 0], l = 0;
+    for (let k = 255; k >= 0 && n2 < snowN * 0.5; k--) { n2 += SN[k]; l += SN[k] * k; for (let j = 0; j < 3; j++) s[j] += SC[k * 3 + j]; }
+    snow = { share: snowN / total, l: l / n2 / 255, r: s[0] / n2 / 255, g: s[1] / n2 / 255, b: s[2] / n2 / 255 };
+  }
+  // the brightest place (the light at the end of a path, the sun), and how light the ground is
+  const bw = 24, bh = Math.max(8, Math.round((24 * H) / W)), cell = new Float64Array(bw * bh), cn = new Float64Array(bw * bh);
+  let low = 0, lowN = 0;
+  for (let y = 0; y < H; y += 2) for (let x = 0; x < W; x += 2) {
+    const i = (y * W + x) * 4, L = (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) / 255, k = Math.min(bh - 1, ((y * bh) / H) | 0) * bw + Math.min(bw - 1, ((x * bw) / W) | 0);
+    cell[k] += L; cn[k]++; if (y > H * 0.67) { low += L; lowN++; }
+  }
+  const soft = (x, y) => { let s = 0, m = 0; for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) { const X = x + a, Y = y + b; if (X < 0 || Y < 0 || X >= bw || Y >= bh) continue; s += cell[Y * bw + X] / (cn[Y * bw + X] || 1); m++; } return s / m; };
+  let spot = { x: 0.5, y: 0.4, l: 0 }, cells = 0;
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    const l = soft(x, y), u = (x + 0.5) / bw, v = (y + 0.5) / bh, rank = l - 0.12 * Math.hypot(u - 0.5, v - 0.45);
+    if (rank > (spot.rank ?? -9)) spot = { x: u, y: v, l, rank };
+  }
+  for (let k = 0; k < cell.length; k++) if (cell[k] / (cn[k] || 1) > spot.l * 0.85) cells++;
+  spot.size = Math.sqrt(cells / cell.length);
   const pct = p => { let acc = 0; for (let i = 0; i < 256; i++) { acc += hist[i]; if (acc >= p * total) return i / 255; } return 1; };
   const bandSum = bands.reduce((a, v) => a + v, 0) || 1;
   return {
@@ -62,8 +106,44 @@ export function measure(canvas) {
     sat: satSum / total, sky: sky / total, green: green / total, skin: skin / total, warmLight: warmLight / total,
     bands: [...bands].map(v => v / bandSum), // colour make-up (sums to 1)
     wb: n > total * 0.04 ? { r: r / n, g: g / n, b: b / n } : null,
-    landscape: W >= H,
+    landscape: W >= H, snow, spot, low: low / (lowN || 1), lean: leanOf(d, W, H),
   };
+}
+
+// How far the walls lean (degrees, + = clockwise). Left and right half are measured
+// apart and averaged: a tower shot from below leans inward on both sides, which is
+// perspective, not a crooked phone.
+function leanOf(d, W, H) {
+  const N = 61, half = [new Float64Array(N), new Float64Array(N)], L = new Float32Array(W * H), xx = new Float64Array(W * (H + 1)), yy = new Float64Array(W * (H + 1)), xy = new Float64Array(W * (H + 1));
+  for (let i = 0; i < L.length; i++) L[i] = 0.2126 * d[i * 4] + 0.7152 * d[i * 4 + 1] + 0.0722 * d[i * 4 + 2];
+  for (let pass = 0; pass < 2; pass++) for (const o of [1, W]) { // soft edges give true angles
+    if (o === 1) { let p = L[0]; for (let i = 1; i < L.length - 1; i++) { const v = L[i]; L[i] = (p + 2 * v + L[i + 1]) / 4; p = v; } } else for (let x = 0; x < W; x++) { let q = L[x]; for (let y = 1; y < H - 1; y++) { const i = y * W + x, v = L[i]; L[i] = (q + 2 * v + L[i + W]) / 4; q = v; } }
+  }
+  // a slightly leaning edge is a staircase of pixels: its lean only shows over a longer stretch
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x, in1 = x > 0 && x < W - 1 && y > 0 && y < H - 1, gx = in1 ? L[i + 1] - L[i - 1] : 0, gy = in1 ? L[i + W] - L[i - W] : 0;
+    xx[i + W] = xx[i] + gx * gx; yy[i + W] = yy[i] + gy * gy; xy[i + W] = xy[i] + gx * gy;
+  }
+  const R = 10;
+  for (let y = R; y < H - R - 1; y += 3) for (let x = 2; x < W - 2; x++) {
+    let a = 0, b = 0, c = 0;
+    for (let k = -2; k <= 2; k++) { const t = (y - R) * W + x + k, u = (y + R + 1) * W + x + k; a += xx[u] - xx[t]; b += yy[u] - yy[t]; c += xy[u] - xy[t]; }
+    if (a < 21 * 350 || a < b * 6) continue; // only clear, near-vertical edges along the whole stretch
+    const k = Math.round(((0.5 * Math.atan2(2 * c, a - b) * 180) / Math.PI) * 2) + 30; // half-degree bins, ±15°
+    if (k >= 0 && k < N) half[x < W / 2 ? 0 : 1][k] += Math.min(160, Math.sqrt(a / 21));
+  }
+  const peak = h => {
+    let sum = 0, best = 0, at = 0;
+    for (const v of h) sum += v;
+    for (let k = 2; k < N - 2; k++) { const s = h[k - 2] + h[k - 1] + h[k] + h[k + 1] + h[k + 2]; if (s > best) { best = s; at = k; } }
+    if (!sum) return null;
+    let a = 0, w = 0; for (let k = at - 2; k <= at + 2; k++) { a += h[k] * k; w += h[k]; }
+    return { a: (a / w - 30) / 2, s: (best / sum) * (N / 5), w: sum };
+  };
+  const [l, r] = half.map(peak);
+  if (!l || !r || Math.min(l.s, r.s) < 1.6 || Math.min(l.w, r.w) < 0.15 * Math.max(l.w, r.w)) return null;
+  if (Math.abs(l.a - r.a) > 8) return null; // the halves disagree: better no turn than a wrong one
+  return { angle: (l.a + r.a) / 2, spread: Math.abs(l.a - r.a) };
 }
 
 // ---------- 2 · build a recipe for this photo ----------
@@ -77,12 +157,18 @@ export function recipe(id, P, A = null, ctx = {}) {
   const people = A?.people?.length || 0;
 
   // exposure towards a target median (in stops ×50, the Exposure slider's scale)
-  const target = { natural: 0.46, social: 0.53, story: 0.47, portrait: 0.5, landscape: 0.44, moody: 0.3, cinematic: 0.41, film: 0.47, bw: 0.45, lowlight: 0.36 }[id];
+  const target = { natural: 0.46, social: 0.53, story: 0.47, portrait: 0.5, landscape: 0.44, moody: 0.3, cinematic: 0.41, film: 0.47, bw: 0.45, lowlight: 0.36, forest: 0.38, alpine: 0.52, snow: 0.6, xmas: 0.2, streaks: 0.44 }[id];
   let ev = clamp(Math.log2(target / Math.max(0.04, P.p50)) * (id === 'lowlight' ? 0.55 : 0.75), -1.3, id === 'lowlight' ? 0.9 : 1.2);
   if (people && id !== 'moody' && id !== 'lowlight') ev = Math.max(ev, -0.3); // bright backgrounds shouldn't darken faces
+  if (id === 'xmas') ev = clamp(ev * 0.4, -0.3, 0.35); // the night stays night; the houses get their own light
+  if (id === 'forest') ev = clamp(ev, -0.5, 0.5);
+  if (id === 'snow' && P.snow) { // white, not grey, and not burnt out: aim the snow itself just under white
+    ev = clamp(2.2 * Math.log2(0.945 / P.snow.l), -0.1, 1.5);
+    ev = Math.min(ev, Math.max(0, 2.2 * Math.log2(0.985 / Math.max(0.05, P.p99)) + 0.25));
+  }
   // Protect the bright parts (sunset skies, windows): brighten only until they
   // approach white, and open the shadows for the rest. Faces may go a bit further.
-  const roof = { landscape: 0.88, moody: 0.9, cinematic: 0.9, natural: 0.94, lowlight: 0.92 }[id] || 0.96;
+  const roof = { landscape: 0.88, moody: 0.9, cinematic: 0.9, natural: 0.94, lowlight: 0.92, snow: 9, xmas: 9 }[id] || 0.96;
   const room = Math.max(0, Math.log2(roof / Math.max(0.05, P.p95))) * 1.1 + (people ? 0.35 : 0);
   if (ev > room) {
     const rest = ev - room; ev = room;
@@ -93,17 +179,23 @@ export function recipe(id, P, A = null, ctx = {}) {
   if (Math.abs(ev) >= 0.15) notes.push(`${ev > 0 ? 'brightened' : 'darkened'} ${Math.abs(ev).toFixed(1)} EV`);
 
   // highlight / shadow recovery from the histogram tails
-  if (P.p99 > 0.96 && id !== 'bw') { add('highlights', -clamp((P.p99 - 0.9) * 320, 0, 60)); notes.push('recovered highlights'); }
-  if (P.p1 < 0.04 && !['moody', 'bw', 'story'].includes(id)) add('shadows', clamp((0.06 - P.p1) * 450, 0, 40));
+  if (P.p99 > 0.96 && !['bw', 'xmas', 'snow'].includes(id)) { add('highlights', -clamp((P.p99 - 0.9) * 320, 0, 60)); notes.push('recovered highlights'); }
+  if (P.p1 < 0.04 && !['moody', 'bw', 'story', 'forest', 'xmas'].includes(id)) add('shadows', clamp((0.06 - P.p1) * 450, 0, 40));
 
   // white balance: grey-world on the midtones (stronger for natural looks, gentle for moods)
-  if (P.wb && id !== 'bw') {
-    const { r, g, b } = P.wb, k = { natural: 1, social: 1, story: 0.8, portrait: 0.8, landscape: 0.8, moody: 0.5, cinematic: 0.7, film: 0.5, lowlight: 0.6 }[id];
+  if (P.wb && id !== 'bw' && id !== 'snow') {
+    const { r, g, b } = P.wb, k = { natural: 1, social: 1, story: 0.8, portrait: 0.8, landscape: 0.8, moody: 0.5, cinematic: 0.7, film: 0.5, lowlight: 0.6, forest: 0.3, alpine: 0.5, xmas: 0.25, streaks: 0.3 }[id];
     const warm = clamp(((b - r) / g) * 110, -32, 32) * k, tint = clamp(((g - (r + b) / 2) / g) * 140, -22, 22) * k;
     add('warmth', warm); add('tint', tint);
     if (Math.abs(warm) > 6) notes.push(warm < 0 ? 'cooled a warm cast' : 'warmed a cool cast');
   }
 
+  // masks made by a style; the editor has 4 mask places, shared with your own masks
+  const masks = [], G = ctx.grids || {};
+  const room4 = () => 4 - (ctx.masksUsed || 0) - masks.length;
+  const mask = (m, a) => { if (room4() > 0) masks.push({ id: uid(), invert: false, ...m, adj: { ...Object.fromEntries(MASK_ADJ.map(k => [k, 0])), ...a } }); else if (!notes.includes(FULL_NOTE)) notes.push(FULL_NOTE); };
+  const ai = (kind, a) => { if (G[kind]) mask({ type: 'ai', auto: kind, ai: { kind, ...G[kind] } }, a); return !!G[kind]; };
+  let curve = null, straighten = null, streak = null, gmap = null;
   const lowSat = P.sat < 0.18, highSat = P.sat > 0.38;
   switch (id) {
     case 'natural':
@@ -182,17 +274,82 @@ export function recipe(id, P, A = null, ctx = {}) {
       notes.push('lifted shadows', 'reduced noise');
       if (P.warmLight > 0.02) notes.push('tamed bright lights');
       break;
+    case 'forest': {
+      add('vibrance', highSat ? 2 : 8); add('warmth', 5); add('vignette', 14); add('glow', 20); add('sharpness', 12);
+      band('green', -48, -6, 2); band('yellow', -18, 10, 4); band('aqua', -20, -20, 0);
+      curve = [[0, 0.03], [0.25, -0.05], [0.5, 0], [0.75, 0.045], [1, -0.012]]; // soft S, blacks slightly lifted
+      const g = clamp(P.low / 0.3, 0.35, 1), s = P.spot;
+      if (s && s.l > 0.35 && s.l > P.p50 + 0.15) {
+        const r = clamp(s.size * 0.7, 0.14, 0.34);
+        mask({ type: 'radial', auto: 'light', radial: { cx: s.x, cy: s.y, rx: r, ry: r, rot: 0, feather: 0.9 } }, { exposure: 14, clarity: 22, texture: 18, glow: 22, warmth: 8 });
+        notes.push('light at the brightest spot');
+      }
+      mask({ type: 'linear', auto: 'ground', linear: { x0: 0.5, y0: 0.96, x1: 0.5, y1: 0.6 } }, { exposure: -24 * g, shadows: -20 * g });
+      notes.push('darker path');
+      if (ai('canopy', { exposure: 14, dehaze: -14, saturation: 6 })) notes.push('glowing leaves');
+      notes.push('greens towards gold');
+      break;
+    }
+    case 'alpine':
+      add('contrast', -12); add('shadows', 16); add('highlights', -10); add('fade', 12); add('warmth', 4); add('saturation', -8); add('vibrance', 6);
+      add('clarity', 5); add('sharpness', 14); add('glow', 5);
+      band('green', -50, -8, 7); band('yellow', -12, -4, 4); band('blue', -4, -22, 34); band('aqua', 0, -16, 24);
+      if (ai('sky', { exposure: 9, saturation: -4, contrast: -10 })) notes.push('pale, soft sky');
+      notes.push('lifted shadows', 'olive-gold greens');
+      break;
+    case 'snow': {
+      add('contrast', 5); add('sharpness', 22); add('vibrance', lowSat ? 10 : 5);
+      if (P.p99 > 0.97) add('highlights', -14);
+      let wl = 0, tl = 0;
+      if (P.snow) {
+        // the exact warmth that turns this snow's colour to white (the slider works in linear light)
+        const { r, g, b } = P.snow, q = Math.pow(b / r, 2.2), warm = clamp(((q - 1) / (q + 1) / 0.18) * 100, -25, 85), tint = clamp(((Math.pow((2 * g) / (r + b), 2.2) - 1) / 0.12) * 100, -40, 40) * 0.8;
+        const part = G.sky ? 0.45 : 0.9; // most of it on the snow only, so a blue sky stays blue
+        add('warmth', warm * part); add('tint', tint * part);
+        if (G.sky) { wl = warm * 0.45; tl = tint * 0.45; }
+        notes.push('white snow'); if (warm > 8) notes.push('removed the blue cast');
+      } else { notes.push('no snow found — kept gentle'); add('clarity', 6); }
+      const dull = P.sky < 0.06 ? 1 : 0.35; // a blue sky needs little
+      if (ai('peak', { clarity: 26, dehaze: 16, texture: 12, warmth: wl, tint: tl })) notes.push('crisp peak'); else { add('clarity', 14); add('dehaze', 8); }
+      if (ai('sky', { exposure: -14 * dull - 3, contrast: 8, dehaze: 8 * dull })) notes.push(dull === 1 ? 'grey sky a little darker' : 'sky kept');
+      break;
+    }
+    case 'xmas':
+      add('blacks', -26); add('contrast', 8); add('highlights', -20); add('warmth', 18); add('vibrance', 10); add('nr', veryDark ? 58 : 42); add('sharpness', 10); add('glow', 8); add('vignette', 10);
+      band('orange', -4, 8, 0); band('yellow', -45, 4, 0); band('blue', 0, -14, -18);
+      if (ai('facade', { exposure: 18, shadows: 24, highlights: -30, clarity: 14, warmth: 6 })) notes.push('lifted the houses'); else add('shadows', 14);
+      if (ai('lights', { glow: 55, warmth: 10 })) notes.push('glowing lights'); else add('glow', 14);
+      if (P.lean && Math.abs(P.lean.angle) > 0.7 && Math.abs(P.lean.angle) < 9 && ctx.geoPlain) { straighten = +(-P.lean.angle).toFixed(1); notes.push(`straightened the walls ${Math.abs(P.lean.angle).toFixed(1)}°`); }
+      notes.push('deep blacks', 'warm gold light', 'reduced noise');
+      break;
+    case 'streaks': {
+      add('contrast', 8); add('glow', 22); add('halation', 38); add('grain', 14); add('vignette', 18); add('dither', 22);
+      gmap = { a: 65, c: ['#1b1464', '#8e3fd0', '#ffd84a'] };
+      const s = ctx.streak;
+      if (s?.grid) {
+        const put = (kind, grid, a) => { const n = masks.length; mask({ type: 'ai', auto: kind, ai: { kind, ...grid } }, a); return masks.length > n ? masks[n].id : null; };
+        const m = put('tap', s.grid, { clarity: 8 }), t = m && s.trees ? put('trees', s.trees, {}) : null;
+        if (m && G.sky && room4() > 0) put('sky', G.sky, { exposure: 6 }); // ready to be subtracted too (Effects › Streaks › Keep off)
+        if (m) streak = { a: 100, len: 75, ang: s.way.ang, ends: 70, vary: 80, mask: m, minus: t ? [t] : [] };
+        notes.push(`streaks along ${s.way.by === 'level' ? 'the horizon' : s.way.by}`); if (t) notes.push('kept off the trees');
+      } else notes.push('tap the thing that moves');
+      notes.push('blue-purple shadows, yellow light');
+      break;
+    }
   }
-  if (dark && id !== 'lowlight') add('nr', veryDark ? 30 : 16); // any dark photo gets some noise reduction
+  if (dark && id !== 'lowlight' && id !== 'xmas') add('nr', veryDark ? 30 : 16); // any dark photo gets some noise reduction
 
   // grading (colour wheels): hues set, strengths added
   const split = { natural: null, social: null, story: null, portrait: null, landscape: null, bw: null, lowlight: null,
     moody: { sh: 210, shs: 16, hi: 40, his: 6, bal: -10 },
     cinematic: { sh: 192, shs: 32, hi: 34, his: 26, bal: -8 },
-    film: { sh: 200, shs: 8, hi: 40, his: 18, bal: 10 } }[id];
+    film: { sh: 200, shs: 8, hi: 40, his: 18, bal: 10 },
+    forest: { sh: 215, shs: 3, hi: 44, his: 16, bal: 5 },
+    alpine: { sh: 60, shs: 3, hi: 42, his: 12, bal: 5 },
+    xmas: { sh: 230, shs: 6, hi: 42, his: 14, bal: -5 } }[id] || null;
 
   // geometry from the AI: crops and horizon
-  let crop = null, straighten = null;
+  let crop = null;
   const scenery = !people && (!A?.box || A.kind === 'landscape' || A.kind === 'architecture');
   const cropFor = (key, a) => {
     const c = A?.crops?.[key];
@@ -213,7 +370,6 @@ export function recipe(id, P, A = null, ctx = {}) {
 
   // portrait: soft background (needs the person mask) + sharper eyes (radial masks on the eyes)
   let bokeh = 0;
-  const masks = [];
   if (id === 'portrait') {
     // only with a person really detected: the mask model alone can "see" people in rocks or food
     if (ctx.segReady && (!A || A.people?.length)) { bokeh = 40; notes.push('softened the background'); } else notes.push('no person found — background left sharp');
@@ -223,7 +379,7 @@ export function recipe(id, P, A = null, ctx = {}) {
     }
     if (masks.length) notes.push(`sharpened ${masks.length > 1 ? `${masks.length} people’s eyes` : 'the eyes'}`);
   }
-  return { id, adj, hsl, split, crop, straighten, bokeh, masks, notes };
+  return { id, adj, hsl, split, curve, streak, gmap, crop, straighten, bokeh, masks, notes };
 }
 
 // A radial mask over a person's eyes: more clarity and a touch of light.
@@ -278,12 +434,16 @@ export function applyStyle(e, R, strength = 100, extra = {}, replaces = {}) {
     for (const [k, v] of Object.entries(replaces)) adj[k] = (adj[k] || 0) - v;
     R = { ...R, adj };
   }
-  const st = { id: R.id, strength, r: R, applied: { adj: {}, hsl: HSL_COLORS.map(() => [0, 0, 0]), split: {}, bokeh: 0 },
+  // the recipe is remembered without the mask pictures: those are kept once, in the masks themselves
+  const slim = { ...R, masks: R.masks.map(m => (m.ai ? { ...m, ai: { kind: m.ai.kind } } : m)) };
+  const st = { id: R.id, strength, r: slim, applied: { adj: {}, hsl: HSL_COLORS.map(() => [0, 0, 0]), split: {}, bokeh: 0 },
     prevGeo: structuredClone(e.geo), prevSplitHues: e.split ? { sh: e.split.sh, hi: e.split.hi, bal: e.split.bal } : null, maskIds: [], ...extra };
   if (R.split) { e.split.sh = R.split.sh; e.split.hi = R.split.hi; e.split.bal = R.split.bal ?? e.split.bal; }
   if (R.crop) e.geo.crop = { ...R.crop };
   if (R.straighten != null) e.geo.straighten = +(e.geo.straighten + R.straighten).toFixed(1);
   for (const m of R.masks) { const c = structuredClone(m); e.masks.push(c); st.maskIds.push(c.id); }
+  if (R.streak) { st.prevStreak = structuredClone(e.streak); e.streak = structuredClone(R.streak); }
+  if (R.gmap) { st.prevGmap = structuredClone(e.gmap); e.gmap = structuredClone(R.gmap); }
   e.autoStyle = st;
   setStrength(e, strength);
   return st;
@@ -302,6 +462,9 @@ export function setStrength(e, strength) {
     const base = e.hsl[i][j] - A.hsl[i][j], v = clamp(Math.round(base + full * k), -100, 100);
     e.hsl[i][j] = v; A.hsl[i][j] = v - base;
   }));
+  if (R.curve) setCurve(e, st, k);
+  if (R.streak) e.streak.len = Math.round(R.streak.len * k);
+  if (R.gmap) e.gmap.a = Math.round(R.gmap.a * k);
   if (R.split) for (const key of ['shs', 'his']) {
     const base = (e.split[key] || 0) - (A.split[key] || 0), v = clamp(Math.round(base + (R.split[key] || 0) * k), 0, 100);
     e.split[key] = v; A.split[key] = v - base;
@@ -314,6 +477,25 @@ export function setStrength(e, strength) {
   st.strength = Math.round(clamp(strength, 0, 100));
 }
 
+// The style's curve is added on top of whatever curve is there: every point moves by the
+// style's own amount, so your points stay yours and come back exactly on removal.
+function setCurve(e, st, k) {
+  const xs = st.r.curve.map(p => p[0]), ys = st.r.curve.map(p => p[1]);
+  const delta = x => { let i = 0; while (i < xs.length - 2 && x > xs[i + 1]) i++; const t = clamp((x - xs[i]) / (xs[i + 1] - xs[i]), 0, 1); return ys[i] + (ys[i + 1] - ys[i]) * t; };
+  const c = st.curve ||= { base: structuredClone(e.curves.m), k: 0, out: null };
+  const now = e.curves.m;
+  // moved a point since? then take the style's share off what's there now
+  if (c.out && JSON.stringify(now) !== c.out) c.base = now.map(([x, y]) => [x, clamp(y - delta(x) * c.k, 0, 1)]).filter(([x, y], i, all) => !(c.added || []).includes(x) || Math.abs(y - lineAt(all, i)) > 0.012);
+  c.k = k;
+  if (!k) { e.curves.m = structuredClone(c.base); c.out = JSON.stringify(e.curves.m); return; }
+  const f = curveSamples(c.base), at = x => { const p = x * 255, i = Math.min(254, Math.floor(p)); return f[i] + (f[i + 1] - f[i]) * (p - i); };
+  c.added = xs.filter(x => !c.base.some(p => Math.abs(p[0] - x) < 0.04));
+  const pts = [...c.base, ...c.added.map(x => [x, at(x)])].sort((a, b) => a[0] - b[0]);
+  e.curves.m = pts.map(([x, y]) => [x, +clamp(y + delta(x) * k, 0, 1).toFixed(4)]);
+  c.out = JSON.stringify(e.curves.m);
+}
+const lineAt = (p, i) => { const a = p[i - 1], b = p[i + 1]; return !a || !b ? p[i][1] : a[1] + ((b[1] - a[1]) * (p[i][0] - a[0])) / (b[0] - a[0] || 1); };
+
 export function removeStyle(e) {
   const st = e.autoStyle;
   if (!st) return;
@@ -323,6 +505,8 @@ export function removeStyle(e) {
     if (st.r.crop) e.geo.crop = { ...st.prevGeo.crop };
     if (st.r.straighten != null) e.geo.straighten = st.prevGeo.straighten;
   }
+  if (st.prevStreak) e.streak = st.prevStreak;
+  if (st.prevGmap) e.gmap = st.prevGmap;
   if (st.r.split && st.prevSplitHues) Object.assign(e.split, st.prevSplitHues);
   e.autoStyle = null;
 }

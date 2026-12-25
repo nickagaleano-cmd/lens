@@ -24,6 +24,8 @@ function facts() {
     ['Editor', s.editor || 'not opened yet'],
     ['Camera', s.camera || '—'],
     ['Framing', s.framing || '—'],
+    ['References', s.refs || 'not opened yet'],
+    ['Like', s.like || '—'],
     ['App', `${s.version || '—'} · ${navigator.standalone || matchMedia('(display-mode: standalone)').matches ? 'Home Screen' : 'browser'} · ${navigator.onLine ? 'online' : 'offline'}`],
     ['Device', `${screen.width}×${screen.height} @${devicePixelRatio}x · ${navigator.hardwareConcurrency || '?'} cores`],
     ['Browser', navigator.userAgent],

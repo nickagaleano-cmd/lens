@@ -3,7 +3,8 @@
 // people/objects from MediaPipe on top; when the AI can't run, the camera
 // calls this directly on the main thread ("basic mode") so the framing box
 // always works.
-import { MODE, personFromPose, personFromBox, pickSubject, bestCrop, imageStats, iou, classifyScene, classifyFor, inTheWay, SCENE_MODE, sharpness } from './score.js';
+import { MODE, personFromPose, personFromBox, pickSubject, bestCrop, imageStats, iou, classifyScene, classifyFor, inTheWay, classifyPlace, SCENE_MODE, sharpness, VEHICLES, viewSubject } from './score.js';
+import { isSun, isHazy } from './nature.js';
 
 // OffscreenCanvas where available (workers, iOS 16.4+), else a DOM canvas.
 const canvas = (w, h) => (typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h }));
@@ -35,7 +36,7 @@ export function buildScene(det, g, W, H, vfp, { place = false } = {}) {
     const [x0, y0] = toView(o.box.x, o.box.y), [x1, y1] = toView(o.box.x + o.box.w, o.box.y + o.box.h);
     const box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
     if (o.label === 'person') { const twin = people.find(p => iou(p.box, box) > 0.3); if (twin) { if (o.score >= 0.4) twin.confirmed = true; } else people.push(Object.assign(personFromBox(box), { sure: Math.min(1, (o.score - 0.3) / 0.3) })); } // a weak box alone isn't sure enough to call it a person
-    else objects.push({ box, label: o.label, score: o.score });
+    else objects.push({ box, label: o.label, score: o.score, parked: !!o.parked });
   }
   const faces = (det.faces || []).map(f => {
     const [x0, y0] = toView(f.box.x, f.box.y), [x1, y1] = toView(f.box.x + f.box.w, f.box.y + f.box.h);
@@ -53,7 +54,10 @@ export function buildScene(det, g, W, H, vfp, { place = false } = {}) {
   };
   if (st.sal) sal = region(st.sal);
   const spread = st.spread ? region(st.spread) : null;
-  return { A, people, objects, faces, horizon, sal, spread, grad: { mean: st.mean, boxMean: st.boxMean }, lum: { mean: st.lumMean, clip: st.clipMean }, stats: st, toGrid, fromGridX: gx => fromGrid(gx + 0.5, 0)[0], fromGridY: gy => fromGrid(0, gy + 0.5)[1] };
+  // the sharp part of a close-up, and one small eye-catching thing in an open view
+  const part = q => { const [x0, y0] = fromGrid((q.x - q.w / 2) * g.w, (q.y - q.h / 2) * g.h), [x1, y1] = fromGrid((q.x + q.w / 2) * g.w, (q.y + q.h / 2) * g.h); return { box: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, anchor: { x: (x0 + x1) / 2, y: (y0 + y1) / 2 } }; };
+  const sharpAt = st.nature ? part(st.nature.sharpAt) : null, spot = st.nature && st.standout ? part(st.standout) : null;
+  return { A, people, objects, faces, horizon, sal, spread, sharpAt, spot, mirrored: (st.nature?.mirror ?? 0) > 0.62 && !!horizon?.line, grad: { mean: st.mean, boxMean: st.boxMean }, lum: { mean: st.lumMean, clip: st.clipMean }, stats: st, toGrid, fromGridX: gx => fromGrid(gx + 0.5, 0)[0], fromGridY: gy => fromGrid(0, gy + 0.5)[1] };
 }
 
 // Is the light on the faces, or behind them? Brightness of each head against a
@@ -144,7 +148,21 @@ export function lift(bmp, gain) {
 // detect(src, W, H) returns people/objects/faces, or is null in basic mode.
 // pace: how often the detectors run. { objects: every Nth frame, pose: every Nth
 // frame unless a person was seen in the last second }.
-let lastObjs = [], frameNo = 0, personAt = -1e9;
+let lastObjs = [], frameNo = 0, personAt = -1e9, parked = [];
+// Cars and bikes that stay where they are aren't "in the way", they're part of the street.
+// Each one is remembered from when it was first seen in its place (o.box in 0–1).
+function markParked(objs, now) {
+  const next = [];
+  for (const o of objs) {
+    if (!VEHICLES.has(o.label)) continue;
+    const was = parked.filter(p => p.label === o.label && iou(p.box, o.box) > 0.7).sort((a, b) => a.t - b.t)[0];
+    next.push(was ? { ...was, seen: now } : { label: o.label, box: o.box, t: now, seen: now });
+    o.parked = !!was && now - was.t > 600;
+  }
+  // the detector blinks: a parked bike keeps its place for a moment
+  parked = [...next, ...parked.filter(p => now - p.seen < 1500 && !next.some(q => q.label === p.label && iou(p.box, q.box) > 0.7))].slice(0, 40);
+}
+
 export function analyzeFrame({ bmp, vf, mode, prev, want, pace = {} }, detect = null) {
   const W = bmp.width, Hh = bmp.height;
   const vfp = { x: vf.x * W, y: vf.y * Hh, w: vf.w * W, h: vf.h * Hh };
@@ -170,7 +188,7 @@ export function analyzeFrame({ bmp, vf, mode, prev, want, pace = {} }, detect = 
       const now = performance.now(), withObjects = frameNo % (pace.objects || 2) === 0;
       const withPose = (pace.pose || 1) < 2 || frameNo % pace.pose === 1 || now - personAt < 1000;
       det = detect(src, W, Hh, withObjects, withPose);
-      if (withObjects && det.ranObjects !== false) lastObjs = det.objs; else det.objs = lastObjs;
+      if (withObjects && det.ranObjects !== false) { lastObjs = det.objs; if (want.classify === 'landscape') markParked(lastObjs, now); } else det.objs = lastObjs;
       if (det.lms.length || lastObjs.some(o => o.label === 'person')) personAt = now;
       out.ran = { pose: withPose, objects: withObjects && (det.ranObjects !== false || !!det.noObjects) }; // a model that can't load isn't waited for
     }
@@ -187,9 +205,14 @@ export function analyzeFrame({ bmp, vf, mode, prev, want, pace = {} }, detect = 
       const cls = want.classify === true ? classifyScene(scene) : classifyFor(scene, want.classify);
       out.scene = cls;
       if (want.classify === 'landscape') {
-        const st = scene.stats;
+        const st = scene.stats, n = st.nature;
+        scene.nature = want.nature !== undefined ? want.nature : cls.nature;
+        const subj = viewSubject(scene);
         out.block = inTheWay(scene);
-        out.place = { urban: cls.urban, sides: st.sides, lights: st.lights, longV: st.longV, longH: st.longH, green: st.green, skyOpen: st.skyOpen, skyClip: st.skyClip, conv: st.conv, fg: st.fg, axis: st.sym > 0.68 && st.symX != null ? scene.fromGridX(st.symX) : null, vp: st.vp && { x: scene.fromGridX(st.vp.gx), y: scene.fromGridY(st.vp.gy), s: st.vp.s } };
+        out.place = { urban: cls.urban, sides: st.sides, lights: st.lights, longV: st.longV, longH: st.longH, green: st.green, skyOpen: st.skyOpen, skyClip: st.skyClip, conv: st.conv, fg: st.fg, axis: st.sym > 0.68 && st.symX != null ? scene.fromGridX(st.symX) : null, vp: st.vp && { x: scene.fromGridX(st.vp.gx), y: scene.fromGridY(st.vp.gy), s: st.vp.s },
+          natures: cls.natures, subj: subj && { x: subj.anchor.x, y: subj.anchor.y, what: subj.what }, layers: n.layers, mirror: scene.mirrored, soft: n.soft, warm: n.warm, mean: st.mean,
+          snow: { share: n.snow, luma: n.snowL, clip: n.snowClip }, sun: isSun(n.sun) ? n.sun : null, haze: isHazy(st, n), sand: n.sand,
+          spot: { x: scene.fromGridX(n.spot.x * g.w), y: scene.fromGridY(n.spot.y * g.h), s: n.spot.s } };
       }
       out.who = scene.people.map(p => ({ sure: +(p.sure ?? -1).toFixed(2), ok: !!p.confirmed, pose: !!p.pts, h: +p.box.h.toFixed(2), w: +p.box.w.toFixed(2), x: +p.box.x.toFixed(2), y: +p.box.y.toFixed(2), vis: p.pts ? Object.values(p.pts).filter(q => q.v > 0.5).length : null })); // debug panel
       out.vTilt = scene.stats.vTilt; out.sym = scene.stats.sym; out.vert = scene.stats.vert; out.horz = scene.stats.horz; out.sky = scene.stats.skyLift;
@@ -227,4 +250,36 @@ export function analyzeFrame({ bmp, vf, mode, prev, want, pace = {} }, detect = 
   }
   bmp.close?.();
   return out;
+}
+
+// A picture in a few plain numbers, for the reference packs: how much sky and green,
+// how high the horizon, how bright, how contrasty, how warm. bands = the average colour
+// of the top, middle and bottom (the little tile shown instead of the photo).
+// Town or nature, and which kind, of a still picture (measurements only).
+export function placeOf(bmp, dark = false) {
+  const sc = buildScene({ lms: [], objs: [], faces: [] }, grid(bmp, 160), bmp.width, bmp.height, { x: 0, y: 0, w: bmp.width, h: bmp.height }, { place: true });
+  sc.dark = dark;
+  return classifyPlace(sc);
+}
+export function lookOf(bmp) {
+  const g = grid(bmp, 160), sc = buildScene({ lms: [], objs: [], faces: [] }, g, bmp.width, bmp.height, { x: 0, y: 0, w: bmp.width, h: bmp.height }, { place: true }), st = sc.stats;
+  let n = 0, s = 0, s2 = 0, warm = 0;
+  const B = [0, 1, 2].map(() => [0, 0, 0, 0]);
+  for (let y = 0; y < g.h; y++) for (let x = 0; x < g.w; x++) {
+    const i = (y * g.w + x) * 4, r = g.rgba[i], q = g.rgba[i + 1], b = g.rgba[i + 2], l = 0.2126 * r + 0.7152 * q + 0.0722 * b, t = B[Math.min(2, Math.floor((y * 3) / g.h))];
+    n++; s += l; s2 += l * l; warm += r - b; t[0] += r; t[1] += q; t[2] += b; t[3]++;
+  }
+  const mean = s / n, r2 = v => Math.round(v * 100) / 100;
+  return {
+    look: { sky: r2(st.skyOpen ?? 0), green: r2(st.green ?? 0), hz: sc.horizon ? r2(sc.horizon.y) : null, mean: r2(mean / 255), con: r2(Math.sqrt(Math.max(0, s2 / n - mean * mean)) / 128), warm: r2(warm / n / 128),
+      bands: B.map(t => '#' + [0, 1, 2].map(k => Math.round(t[k] / t[3]).toString(16).padStart(2, '0')).join('')) },
+    nature: classifyPlace(sc).nature,
+  };
+}
+// 1 = the same plain measurements, 0 = nothing alike.
+export function lookAlike(a, b) {
+  if (!a || !b) return 0.5;
+  const hz = a.hz == null || b.hz == null ? (a.hz === b.hz ? 0 : 0.3) : Math.abs(a.hz - b.hz);
+  const d = Math.abs(a.sky - b.sky) * 0.8 + Math.abs(a.green - b.green) + hz * 0.6 + Math.abs(a.mean - b.mean) * 1.2 + Math.abs(a.con - b.con) * 0.6 + Math.abs(a.warm - b.warm) * 1.5;
+  return Math.max(0, 1 - d / 1.4);
 }

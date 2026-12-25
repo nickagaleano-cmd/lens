@@ -1,3 +1,4 @@
+import { natureStats, natureScores, natureOf, snowy, dryLeaf } from './nature.js';
 // Composition scoring (runs in the vision worker; no DOM). Geometry is in
 // "view units": x ∈ [0, A], y ∈ [0, 1], where A = view width / height.
 
@@ -15,6 +16,7 @@ export const MODES = [
   // internal: picked by Auto, not shown in the mode strip
   { id: 'architecture', label: 'Architecture', hidden: true, fill: 0.62, clutter: 0.5, centerOK: true },
   { id: 'city', label: 'City', hidden: true, clutter: 0.4 }, // streets, squares, rivers with bridges: the wide view
+  { id: 'closeup', label: 'Close-up', hidden: true, fill: 0.34, clutter: 0.5, centerOK: true },
   { id: 'pet', label: 'Pet', hidden: true, fill: 0.35, eyeY: 0.4, headroom: [0.05, 0.2], lead: 0.8, clutter: 1.0, centerOK: true },
 ];
 export const ANIMALS = new Set(['cat', 'dog', 'bird', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'teddy bear']);
@@ -100,7 +102,14 @@ export function pickSubject(mode, scene) {
     if (p) return { mode: 'pet', kind: 'pet', box: p.box, anchor: { x: p.box.x + p.box.w / 2, y: p.box.y + p.box.h * 0.3 }, headTop: p.box.y, facing: 0, joints: null, label: p.label };
   }
   const M = MODE[mode];
-  if (M.horizonMode) return { mode, kind: 'landscape' };
+  if (M.horizonMode) {
+    // a flower or plant up close: frame the sharp part, not a horizon
+    if (scene.nature === 'closeup') {
+      const z = scene.sharpAt || scene.sal || scene.spread;
+      if (z) return { mode: 'closeup', kind: 'salient', box: z.box, anchor: z.anchor, headTop: null, facing: 0, joints: null };
+    }
+    return { mode, kind: 'landscape', focus: viewSubject(scene) };
+  }
   if (mode === 'city') {
     // where the lines of the street run to, or the mirror axis; else just the view
     const st = scene.stats || {}, vp = st.vp?.s >= VP_MIN && scene.fromGridX ? { x: scene.fromGridX(st.vp.gx), y: scene.fromGridY(st.vp.gy) } : null;
@@ -138,6 +147,23 @@ export function pickSubject(mode, scene) {
   return null;
 }
 
+// The small subject of a view: an animal, a tiny person (a snowboarder, a hiker), or
+// else one clearly eye-catching spot (a tree, a cabin). null = the view itself.
+export function viewSubject(scene) {
+  const A = scene.A, view = { x: 0, y: 0, w: A, h: 1 }, seen = b => overlap(b, view) / (area(b) || 1) > 0.9;
+  const list = [
+    ...scene.objects.filter(o => ANIMALS.has(o.label) && o.score > 0.35).map(o => ({ box: o.box, what: o.label, p: 1 + o.score })),
+    ...scene.people.filter(p => (p.sure ?? 1) > 0.15 || p.confirmed).map(p => ({ box: p.box, what: 'person', p: 0.8 + (p.sure ?? 0.5) })),
+  ].filter(q => q.box.h > 0.015 && q.box.h < 0.4 && q.box.w < A * 0.45 && seen(q.box));
+  if (list.length) {
+    // a herd or a group of skiers near each other: the biggest one leads
+    const s = list.sort((a, b) => b.p * Math.sqrt(area(b.box)) - a.p * Math.sqrt(area(a.box)))[0];
+    return { what: s.what, box: s.box, anchor: { x: s.box.x + s.box.w / 2, y: s.box.y + s.box.h / 2 } };
+  }
+  const z = scene.spot;
+  return z && z.box.w < A * 0.5 && z.box.h < 0.5 && seen(z.box) ? { what: 'spot', ...z } : null;
+}
+
 // ---------- candidates ----------
 function candidates(s, scene, cropA, live) {
   const A = scene.A, M = MODE[s.mode];
@@ -148,7 +174,8 @@ function candidates(s, scene, cropA, live) {
     const h = hMax * k, w = h * cropA;
     if (s.kind === 'landscape') {
       const hy = scene.horizon ? scene.horizon.y : 0.5;
-      for (const fy of [1 / 3, 2 / 3, 0.5]) out.push({ x: (A - w) / 2, y: hy - fy * h, w, h, k });
+      const xs = s.focus ? [(A - w) / 2, ...[1 / 3, 1 / 2, 2 / 3].map(fx => s.focus.anchor.x - fx * w)] : [(A - w) / 2];
+      for (const x of xs) for (const fy of [1 / 3, 2 / 3, 0.5]) out.push({ x, y: hy - fy * h, w, h, k });
       continue;
     }
     if (s.kind === 'city') {
@@ -191,6 +218,12 @@ export function scoreCrop(c, s, scene, { live = true, prev = null } = {}) {
         const want = below >= above ? 1 / 3 : 2 / 3;
         parts.fg = 0.6 * Math.max(0, 1 - Math.abs(hy - want) / 0.1);
       }
+      if (scene.mirrored) parts.horizon = Math.max(parts.horizon, 1.5 * Math.max(0, 1 - Math.abs(hy - 0.5) / 0.08)); // a mirror lake: the shore in the middle
+    }
+    if (s.focus) {
+      // the horse, the snowboarder, the lone tree: whole, and on a third
+      const b = s.focus.box, fx = rx(s.focus.anchor.x), inside = overlap(b, c) / (area(b) || 1);
+      parts.subject = 1.3 * Math.max(0, 1 - Math.min(Math.abs(fx - 1 / 3), Math.abs(fx - 2 / 3)) / 0.1) - (inside < 0.98 ? 3 : 0);
     }
   } else if (s.kind === 'city') {
     parts.lead = s.symmetric ? 1.8 * Math.max(0, 1 - Math.abs(rx(s.axis) - 0.5) / 0.08) : s.vp ? 1.2 * leadFit(rx(s.vp.x)) : 0;
@@ -422,7 +455,8 @@ export function imageStats(rgba, w, h, toGrid, withPlace = false) {
       if (v > sym) { sym = v; symX = cx; }
     }
   }
-  const place = withPlace ? placeStats(rgba, L, G, w, h, mean) : {};
+  const place = withPlace ? placeStats(rgba, L, G, w, h, mean, horizon) : {};
+  if (withPlace) place.standout = standout(G, w, h, horizon);
   let top = 0, bot = 0;
   for (let y = 0; y < h / 3; y++) for (let x = 0; x < w; x++) top += L[y * w + x];
   for (let y = Math.floor((2 * h) / 3); y < h; y++) for (let x = 0; x < w; x++) bot += L[y * w + x];
@@ -437,17 +471,17 @@ export function imageStats(rgba, w, h, toGrid, withPlace = false) {
 // What tells a city from nature: long straight edges (walls, window rows, roof
 // lines) against greenery and texture; open sky and how much of it is blown out;
 // the point the lines of a street, river or bridge run towards; foreground detail.
-function placeStats(rgba, L, G, w, h, mean) {
+function placeStats(rgba, L, G, w, h, mean, horizon) {
   const thr = Math.max(12, mean * 0.8), minV = Math.max(6, Math.round(h * 0.03)), minH = Math.max(6, Math.round(w * 0.045));
   const runV = new Uint16Array(w), prevV = new Uint16Array(w);
   let hPrev = new Uint16Array(h + 2), hRun = new Uint16Array(h + 2);
-  let edge = 0, longV = 0, longH = 0, cL = 0, cR = 0, nL = 0, nR = 0;
+  let edge = 0, longV = 0, longH = 0, cL = 0, cR = 0, nL = 0, nR = 0, vL = 0, vR = 0;
   const E = []; // slanted edges for the vanishing point: x, y, direction, strength
   const grads = (x, y) => {
     const i = y * w + x;
     return [L[i - w + 1] + 2 * L[i + 1] + L[i + w + 1] - L[i - w - 1] - 2 * L[i - 1] - L[i + w - 1], L[i + w - 1] + 2 * L[i + w] + L[i + w + 1] - L[i - w - 1] - 2 * L[i - w] - L[i - w + 1]];
   };
-  const kind = new Uint8Array(w * h);
+  const kind = new Uint8Array(w * h), colV = new Float64Array(20);
   for (let y = 1; y < h - 1; y++) {
     prevV.set(runV);
     for (let x = 1; x < w - 1; x++) {
@@ -457,7 +491,7 @@ function placeStats(rgba, L, G, w, h, mean) {
       edge += m;
       if (ax > 3.5 * ay) {
         runV[x] = 1 + Math.max(prevV[x], prevV[x - 1], prevV[x + 1]);
-        if (runV[x] >= minV) { longV += m; const lean = Math.atan(gy / gx) * m; if (x < w / 2) { cL += lean; nL += m; } else { cR += lean; nR += m; } }
+        if (runV[x] >= minV) { longV += m; colV[Math.min(19, (x / w * 20) | 0)] += m; const a = Math.atan(gy / gx), lean = a * m; if (x < w / 2) { cL += lean; nL += m; vL += a * lean; } else { cR += lean; nR += m; vR += a * lean; } }
       } else {
         runV[x] = 0;
         if (ay > 4 * ax) kind[y * w + x] = 1;
@@ -491,12 +525,24 @@ function placeStats(rgba, L, G, w, h, mean) {
     }
     if (vp) vp.s = Math.round(vp.s * 100) / 100;
   }
-  let green = 0, n = 0, sky = 0, skyClip = 0, fg = 0, fgN = 0;
+  let green = 0, veg = 0, n = 0, sky = 0, skyClip = 0, fg = 0, fgN = 0;
+  // Snow on the ground is as smooth and pale as a cloud: once the lower part is snowy,
+  // white below the first real edge in a column (the skyline) isn't sky.
+  let white = 0, wn = 0;
+  for (let y = Math.round(h * 0.6); y < h; y += 4) for (let x = 0; x < w; x += 4) { const i = y * w + x, j = i * 4; wn++; if (snowy(Math.max(rgba[j], rgba[j + 1], rgba[j + 2]), Math.min(rgba[j], rgba[j + 1], rgba[j + 2]), L[i])) white++; }
+  const snowGround = white / (wn || 1) > 0.4, under = new Uint8Array(w), hy = horizon ? horizon.gy : h;
   for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2) {
     const i = y * w + x, r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
     n++;
-    if (g >= r * 0.98 && g > b * 1.12 && g - b > 12) green++;
-    if (y < h * 0.45 && G[i] < Math.max(16, mean * 0.5) && b >= r * 0.9) { sky++; if (Math.max(r, g, b) >= 250) skyClip++; }
+    if (g >= r * 0.98 && g > b * 1.12 && g - b > 12) { green++; veg++; } else if (dryLeaf(r, g, b, G[i] > Math.max(24, mean * 0.7))) veg++;
+    if (y < h * 0.45) {
+      if (G[i] > Math.max(90, mean * 2)) under[x] = 1;
+      const top = Math.max(r, g, b), smooth = G[i] < Math.max(16, mean * 0.5);
+      // blue and grey skies, and warm ones at sunrise and sunset (a smooth glow in the upper part)
+      const dusk = r >= g * 0.98 && g > b * 0.8 && top > 90 && y < h * 0.4 && y < hy && !under[x];
+      const ground = y > hy + 2 || (snowGround && under[x] && snowy(top, Math.min(r, g, b), L[i]));
+      if (smooth && !ground && (b >= r * 0.9 || dusk)) { sky++; if (top >= 250) skyClip++; }
+    }
     if (y > h * 0.68) { fg += G[i]; fgN++; }
   }
   // detail right up to the left and right edges (a row of houses, a street) or
@@ -508,12 +554,27 @@ function placeStats(rgba, L, G, w, h, mean) {
     let run = 0;
     for (let x = 0; x < w; x++) { if (L[y * w + x] > 205) run++; else { if (run && run < w * 0.07) lights++; run = 0; } }
   }
-  const k = 1 / (edge || 1), deg = 180 / Math.PI;
+  const k = 1 / (edge || 1), deg = 180 / Math.PI, sway = (v, c, n) => (n ? Math.max(0, v / n - (c / n) ** 2) : 0) * n;
   return {
-    longV: longV * k, longH: longH * k, green: green / n, skyOpen: sky / (n * 0.45), skyClip: skyClip / n,
+    longV: longV * k, longH: longH * k, cols: longV > 0 ? colV.reduce((t, v) => t + (v > longV * 0.035 ? 1 : 0), 0) : 0, green: green / n, veg: veg / n, skyOpen: sky / (n * 0.45), skyClip: skyClip / n,
     conv: nL > 0 && nR > 0 ? (cR / nR - cL / nL) * deg : 0, // walls leaning towards each other (camera tilted up)
-    vp, sides: mean > 0 ? Math.min(sl, sr) / (sn || 1) / mean : 1, lights, fg: fgN && mean > 0 ? fg / fgN / mean : 0, edge: edge / (w * h),
+    vp, sides: mean > 0 ? Math.min(sl, sr) / (sn || 1) / mean : 1, lights, wob: nL + nR ? Math.sqrt((sway(vL, cL, nL) + sway(vR, cR, nR)) / (nL + nR)) * deg : 0, fg: fgN && mean > 0 ? fg / fgN / mean : 0, edge: edge / (w * h), nature: natureStats(rgba, L, G, w, h, mean, horizon ? horizon.gy : null),
   };
+}
+
+// One clear thing standing up against the sky (a tree, a cabin, a cross on a ridge):
+// detail just above the horizon that sits in one narrow stretch, not all along it.
+function standout(G, w, h, hz) {
+  if (!hz) return null;
+  const N = 16, col = new Float64Array(N), y1 = hz.gy - Math.round(h * 0.025), y0 = Math.max(1, hz.gy - Math.round(h * 0.3));
+  if (y1 - y0 < h * 0.08) return null;
+  for (let y = y0; y < y1; y++) for (let x = 1; x < w - 1; x++) col[Math.min(N - 1, (x / w * N) | 0)] += G[y * w + x];
+  const tot = col.reduce((a, b) => a + b, 0) || 1, k = col.indexOf(Math.max(...col));
+  let a = k, b = k; while (a > 0 && col[a - 1] > col[k] * 0.35) a--; while (b < N - 1 && col[b + 1] > col[k] * 0.35) b++;
+  let s = 0; for (let i = a; i <= b; i++) s += col[i];
+  if (b - a + 1 > 6 || s / tot < 0.7 || col[k] / ((y1 - y0) * w / N) < 14) return null;
+  let top = y1; for (let y = y0; y < y1; y++) { let t = 0; for (let x = Math.round(a * w / N); x < (b + 1) * w / N; x++) t = Math.max(t, G[y * w + x] || 0); if (t > 60) { top = y; break; } }
+  return { x: (a + b + 1) / 2 / N, y: (top + hz.gy) / 2 / h, w: (b - a + 1) / N, h: Math.max(0.05, (hz.gy - top) / h) };
 }
 
 // Variance of the Laplacian over a region (sharpness), on the luma grid.
@@ -554,6 +615,13 @@ export function classifyPlace(scene) {
   // long straight walls and window rows = built-up; greenery and a lone horizon = nature;
   // in the dark, many small lights = a town
   let urban = clamp((straight - 0.05) / 0.12, 0, 1) * (1 - 0.8 * clamp(((st.green ?? 0) - 0.2) / 0.35, 0, 1)) * clamp((st.longV ?? 0) / 0.06, 0, 1);
+  // what looks built but isn't: greenery that isn't green (autumn, dry grass), rough edges that
+  // sway (cliffs, trunks), one thin post with open country around it, a flower up close
+  if (!scene.dark) urban *= 1 - 0.8 * clamp(((st.veg ?? 0) - (st.green ?? 0) - 0.25) / 0.3, 0, 1) * clamp(((st.wob ?? 0) - 4) / 1.5, 0, 1);
+  if ((st.longH ?? 0) < 0.03) urban *= 1 - clamp(((st.wob ?? 0) - 4.2) / 0.7, 0, 1);
+  if (st.cols && st.cols < 4 && (st.lights ?? 0) < 10) urban *= clamp((st.cols - 1) / 3, 0, 1);
+  const natures = natureScores(st, hz);
+  urban *= 1 - 0.8 * (natures.closeup || 0) * (scene.dark ? 0 : 1);
   if (scene.dark) urban = Math.max(urban, clamp(((st.lights ?? 0) - 10) / 25, 0, 1));
   // one building: a facade that mirrors itself, or walls with open space on both sides; a street running into the distance isn't
   const vp = st.vp?.s >= VP_MIN ? clamp((st.vp.s - VP_MIN) / 0.05 + 0.5, 0, 1) : 0;
@@ -564,14 +632,14 @@ export function classifyPlace(scene) {
   sc.landscape = clamp(1 - urban, 0, 1) * (0.62 + 0.18 * clamp((st.skyOpen ?? 0) / 0.5, 0, 1) + 0.1 * clamp((st.green ?? 0) / 0.2, 0, 1) + (hz ? 0.1 : 0));
   for (const k in sc) sc[k] = Math.round(sc[k] * 100) / 100;
   const o = Object.keys(sc).sort((a, b) => sc[b] - sc[a]);
-  return { type: sc[o[0]] < 0.15 ? 'none' : o[0], conf: sc[o[0]], scores: sc, urban: Math.round(urban * 100) / 100 };
+  return { type: sc[o[0]] < 0.15 ? 'none' : o[0], conf: sc[o[0]], scores: sc, urban: Math.round(urban * 100) / 100, natures, nature: natureOf(natures) };
 }
 export const VEHICLES = new Set(['car', 'bus', 'truck', 'motorcycle', 'bicycle', 'train']);
 // Passers-by and cars that would spoil a view: large in the frame, or cut off at its edge.
 export function inTheWay(scene) {
   const A = scene.A, view = { x: 0, y: 0, w: A, h: 1 };
   const real = scene.people.filter(p => (p.sure ?? 1) > 0.6 && (!p.pts || p.confirmed || (p.nvis >= 13 && p.box.h >= 0.8 * p.box.w))).map(p => ({ box: p.box, what: 'person' }));
-  for (const o of scene.objects) if (VEHICLES.has(o.label) && o.score > 0.45) real.push({ box: o.box, what: o.label === 'person' ? 'person' : 'car' });
+  for (const o of scene.objects) if (VEHICLES.has(o.label) && o.score > 0.45 && !o.parked) real.push({ box: o.box, what: o.label === 'person' ? 'person' : 'car' });
   let hit = null;
   for (const { box: b, what } of real) {
     const seen = overlap(b, view);

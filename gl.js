@@ -14,19 +14,23 @@ export const HSL_COLORS = [
   { id: 'aqua', name: 'Aqua', css: '#4de0e0' }, { id: 'blue', name: 'Blue', css: '#4d7dff' },
   { id: 'purple', name: 'Purple', css: '#a45dff' }, { id: 'magenta', name: 'Magenta', css: '#ff4dc4' },
 ];
-export const MASK_ADJ = ['exposure', 'contrast', 'saturation', 'warmth', 'clarity', 'tint', 'highlights', 'shadows'];
+export const MASK_ADJ = ['exposure', 'contrast', 'saturation', 'warmth', 'clarity', 'tint', 'highlights', 'shadows', 'dehaze', 'texture', 'glow'];
 
 export const DEFAULT_EDITS = Object.freeze({
   v: 2, preset: null, strength: 80,
   exposure: 0, brightness: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0, warmth: 0, tint: 0,
   saturation: 0, vibrance: 0, sharpness: 0, grain: 0, vignette: 0, fade: 0,
-  clarity: 0, texture: 0, dehaze: 0, nr: 0,
+  clarity: 0, texture: 0, dehaze: 0, glow: 0, nr: 0,
   curves: { m: IDENT, r: IDENT, g: IDENT, b: IDENT },
   hsl: HSL_COLORS.map(() => [0, 0, 0]),
   // colour grading: shadow / midtone / highlight wheels (hue°, strength), balance, blending
   split: { sh: 215, shs: 0, mh: 30, mhs: 0, hi: 40, his: 0, gh: 30, ghs: 0, bal: 0, blend: 50 },
   bokeh: 0, bgExp: 0,
-  masks: [],
+  gmap: { a: 0, c: ['#1b1464', '#8e3fd0', '#ffd84a'] }, // gradient map: strength; shadow, middle and highlight colour
+  halation: 0, dither: 0,
+  // motion streaks: the object under mask `mask` is smeared one way; masks in `minus` stay clean
+  streak: { a: 0, len: 75, ang: 0, ends: 60, vary: 70, mask: null, minus: [] },
+  masks: [], // a mask can list other masks in `minus`: its effect stays off wherever they cover
   geo: { rot: 0, flip: false, straighten: 0, crop: { x: 0, y: 0, w: 1, h: 1 } },
   border: 'none', // legacy (before frames); migrated to frame.id
   // creative tools (creative.js): frame, effects, Instagram size, sticker/text/drawing layers
@@ -47,7 +51,7 @@ export function normalizeEdits(e) {
   for (const k of Object.keys(d)) {
     if (e[k] === undefined || k === 'v') continue;
     if (k === 'geo') d.geo = { ...d.geo, ...e.geo, crop: { ...d.geo.crop, ...e.geo?.crop } };
-    else if (k === 'curves' || k === 'split' || k === 'frame' || k === 'fx' || k === 'size') d[k] = { ...d[k], ...structuredClone(e[k]) };
+    else if (k === 'curves' || k === 'split' || k === 'frame' || k === 'fx' || k === 'size' || k === 'streak' || k === 'gmap') d[k] = { ...d[k], ...structuredClone(e[k]) };
     else d[k] = structuredClone(e[k]);
   }
   if (d.border !== 'none') { if (d.frame.id === 'none' && LEGACY_BORDER[d.border]) d.frame.id = LEGACY_BORDER[d.border]; d.border = 'none'; }
@@ -57,7 +61,7 @@ export function normalizeEdits(e) {
 }
 // Keys that make up a "look" (copy/paste, custom presets). Geometry, masks and
 // portrait blur are specific to one photo.
-export const LOOK_KEYS = Object.keys(DEFAULT_EDITS).filter(k => !['v', 'geo', 'masks', 'bokeh', 'bgExp', 'border', 'frame', 'fx', 'size', 'layers', 'autoStyle'].includes(k));
+export const LOOK_KEYS = Object.keys(DEFAULT_EDITS).filter(k => !['v', 'geo', 'masks', 'streak', 'bokeh', 'bgExp', 'border', 'frame', 'fx', 'size', 'layers', 'autoStyle'].includes(k));
 export const isNeutral = e => JSON.stringify(normalizeEdits(e)) === JSON.stringify(DEFAULT_EDITS);
 
 // ---------- shaders ----------
@@ -88,21 +92,81 @@ void main() {
   gl_FragColor = c;
 }`;
 
+// Only what is bright, for the glow: tapped finely (LOD bias) so small lamps survive.
+const FS_BRIGHT = `precision highp float; varying vec2 vUv;
+uniform sampler2D uSrc; uniform vec2 uStep; uniform float uBias;
+void main() {
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) {
+    vec3 s = texture2D(uSrc, vUv + (vec2(float(i), float(j)) - 1.5) * uStep, uBias).rgb;
+    float m = max(s.r, max(s.g, s.b)) * 0.6 + dot(s, vec3(0.2126, 0.7152, 0.0722)) * 0.4;
+    float k = smoothstep(0.5, 0.95, m);
+    acc += s * k * k;
+  }
+  gl_FragColor = vec4(acc / 16.0, 1.0);
+}`;
+
+// Motion streaks, on a layer of their own (premultiplied): each fine row looks back along the
+// direction for the object, takes its colour from the edge it meets first, and fades with the
+// distance. Every row has its own length; the far ends are brighter.
+const FS_STREAK = `precision highp float; varying vec2 vUv;
+uniform sampler2D uSrc, uBrush; uniform vec4 uSel, uMinus; uniform vec2 uDir;
+uniform float uAspect, uLen, uVary, uEnds, uAmt, uSeed, uInv;
+float rnd(float n) { return fract(sin(n * 12.9898 + uSeed) * 43758.5453); }
+float cover(vec2 q) { vec4 b = texture2D(uBrush, q) * uSel; float m = b.x + b.y + b.z + b.w; return smoothstep(0.35, 0.65, uInv > 0.5 ? 1.0 - m : m); }
+float row(float v) { float i = floor(v), f = fract(v); return mix(rnd(i), rnd(i + 1.0), f * f * (3.0 - 2.0 * f)); }
+float at(vec2 q) { vec2 u = vec2(q.x / uAspect, q.y); return cover(u) * step(0.0, u.x) * step(u.x, 1.0) * step(0.0, u.y) * step(u.y, 1.0); }
+void main() {
+  vec2 p = vec2(vUv.x * uAspect, vUv.y);
+  float v = dot(p, vec2(-uDir.y, uDir.x));
+  float r1 = row(v * 70.0), r2 = row(v * 180.0 + 31.0), r3 = row(v * 330.0 + 77.0);
+  float L = uLen * mix(1.0, clamp((r1 * 0.4 + r2 * 0.4 + r3 * 0.2) * 1.9 - 0.4, 0.08, 1.0), uVary);
+  float hit = -1.0;
+  if (at(p) > 0.5) hit = 0.0;
+  else for (int i = 1; i < 72; i++) if (at(p - uDir * (float(i) / 71.0) * L) > 0.5) { hit = float(i) / 71.0; break; }
+  if (hit < 0.0) { gl_FragColor = vec4(0.0); return; }
+  if (hit > 0.0) { // the exact edge, or the streaks get a dotted pattern
+    float lo = hit - 1.0 / 71.0, hi = hit;
+    for (int i = 0; i < 6; i++) { float mid = (lo + hi) * 0.5; if (at(p - uDir * mid * L) > 0.5) hi = mid; else lo = mid; }
+    hit = hi;
+  }
+  // its colour: the first stretch of the object behind that edge
+  vec3 col = vec3(0.0); float ws = 0.0;
+  for (int i = 0; i < 10; i++) {
+    float f = (float(i) + 0.5) / 10.0; vec2 q = p - uDir * (hit * L + f * 0.09);
+    float w = at(q) * (1.0 - 0.8 * f) + 0.0001;
+    col += texture2D(uSrc, vec2(q.x / uAspect, q.y)).rgb * w; ws += w;
+  }
+  col /= ws;
+  float a = (1.0 - 0.62 * hit) * (1.0 - smoothstep(0.93, 1.0, hit)) * mix(0.5, 1.0, smoothstep(0.0, 0.05, hit)) * (0.8 + 0.2 * r2);
+  col *= 0.88 + 0.24 * r3;
+  float e = uEnds * smoothstep(0.5, 0.94, hit) * (0.35 + 0.65 * r1);
+  col = col * (1.0 + 0.9 * e) + vec3(0.22, 0.2, 0.17) * e;
+  a = mix(a, min(1.0, a * 1.6), e);
+  vec4 off = texture2D(uBrush, vUv) * uMinus;
+  a *= uAmt * (1.0 - smoothstep(0.3, 0.7, max(max(off.x, off.y), max(off.z, off.w))));
+  gl_FragColor = vec4(clamp(col, 0.0, 1.0) * a, a);
+}`;
+const FS_OVER = `precision highp float; varying vec2 vUv; uniform sampler2D uSrc, uStreak;
+void main() { vec4 s = texture2D(uStreak, vUv); gl_FragColor = vec4(texture2D(uSrc, vUv).rgb * (1.0 - s.a) + s.rgb, 1.0); }`;
+
 const FS_MAIN = `precision highp float;
 varying vec2 vUv;
-uniform sampler2D uImg, uLut, uCurve, uBlurA, uBlurB, uSeg, uBrush;
+uniform sampler2D uImg, uLut, uCurve, uBlurA, uBlurB, uSeg, uBrush, uGlowA, uGlowB, uStreak;
 uniform mat3 uM;
 uniform vec2 uTap, uOut;
 uniform float uAspect, uSeed;
 uniform float uExp, uCon, uHi, uSh, uTemp, uTint, uSat, uVib, uSharp, uGrain, uVig, uFade, uLutAmt;
 uniform float uClarity, uDehaze, uNR, uCurveOn, uHslOn, uBokeh, uBgExp, uSegOn, uShowMask;
-uniform float uBri, uWhi, uBlk, uTex, uSplitBlend;
+uniform float uBri, uWhi, uBlk, uTex, uTexOn, uGlow, uGlowOn, uSplitBlend, uStreakOn, uGmap, uHala, uDither;
+uniform vec3 uGmapC[3];
+uniform vec4 uMaskSub[4];
 uniform vec3 uSplitMid, uSplitGlobal;
 uniform vec3 uHsl[8];
 uniform vec3 uSplitSh, uSplitHi;
 uniform float uSplitBal;
 uniform float uMaskType[4];
-uniform vec4 uMaskA[4], uMaskB[4], uMaskAdj[4], uMaskAdj2[4];
+uniform vec4 uMaskA[4], uMaskB[4], uMaskAdj[4], uMaskAdj2[4], uMaskAdj3[4];
 
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 vec3 lut(vec3 c) {
@@ -113,6 +177,7 @@ vec3 lut(vec3 c) {
   vec2 t1 = vec2(mod(b1, 8.0), floor(b1 / 8.0)) / 8.0;
   return mix(texture2D(uLut, t0 + rg).rgb, texture2D(uLut, t1 + rg).rgb, b - b0);
 }
+float bayer2(vec2 a) { a = floor(a); return fract(a.x / 2.0 + a.y * a.y * 0.75); }
 float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
 float vnoise(vec2 p) {
   vec2 i = floor(p), f = fract(p), u = f * f * (3.0 - 2.0 * f);
@@ -144,7 +209,10 @@ vec3 hsl2rgb(vec3 h) {
 
 void main() {
   vec2 uv = (uM * vec3(vUv, 1.0)).xy;   // 0 · CROP / rotate / straighten / flip (one uv matrix)
-  vec3 raw = texture2D(uImg, uv).rgb, c = raw;
+  vec3 raw = texture2D(uImg, uv).rgb;
+  float smear = 0.0;
+  if (uStreakOn > 0.5) { vec4 s = texture2D(uStreak, uv); raw = raw * (1.0 - s.a) + s.rgb; smear = s.a; }
+  vec3 c = raw;
   vec4 bA = texture2D(uBlurA, uv), bB = texture2D(uBlurB, uv);
   // Portrait background blur replaces source pixels, so it comes first.
   float subj = 1.0;
@@ -174,12 +242,14 @@ void main() {
            + texture2D(uImg, uv + vec2(0.0, uTap.y)).rgb + texture2D(uImg, uv - vec2(0.0, uTap.y)).rgb;
     dSharp = luma(raw) - luma(n * 0.25);
   }
-  if (uTex != 0.0) {
+  if (uTexOn > 0.5) {
     vec2 t2 = uTap * 2.0;
     vec3 n2 = (texture2D(uImg, uv + vec2(t2.x, 0.0)).rgb + texture2D(uImg, uv - vec2(t2.x, 0.0)).rgb
              + texture2D(uImg, uv + vec2(0.0, t2.y)).rgb + texture2D(uImg, uv - vec2(0.0, t2.y)).rgb) * 0.25;
-    if (uTex > 0.0) dTex = luma(raw) - luma(n2); else dSmooth = n2 - raw;
+    dTex = luma(raw) - luma(n2); dSmooth = n2 - raw;
   }
+  // streaks have no fine detail to sharpen or clean up
+  if (smear > 0.0) { float k = 1.0 - smear; detail *= k; dNR *= k; dSmooth *= k; dSharp *= k; dTex *= k; }
   // local masks → weights (linear, radial, brush/AI bitmap)
   vec4 brush = texture2D(uBrush, uv), mw = vec4(0.0);
   for (int i = 0; i < 4; i++) {
@@ -198,8 +268,14 @@ void main() {
     if (t > 0.5 && b.z > 0.5) w = 1.0 - w;
     if (i == 0) mw.x = w; else if (i == 1) mw.y = w; else if (i == 2) mw.z = w; else mw.w = w;
   }
+  // subtract: a mask lets go wherever the masks it lists cover
+  vec4 m0 = mw;
+  mw.x *= 1.0 - clamp(dot(uMaskSub[0], m0), 0.0, 1.0); mw.y *= 1.0 - clamp(dot(uMaskSub[1], m0), 0.0, 1.0);
+  mw.z *= 1.0 - clamp(dot(uMaskSub[2], m0), 0.0, 1.0); mw.w *= 1.0 - clamp(dot(uMaskSub[3], m0), 0.0, 1.0);
   vec4 la = uMaskAdj[0] * mw.x + uMaskAdj[1] * mw.y + uMaskAdj[2] * mw.z + uMaskAdj[3] * mw.w;
   vec4 lb = uMaskAdj2[0] * mw.x + uMaskAdj2[1] * mw.y + uMaskAdj2[2] * mw.z + uMaskAdj2[3] * mw.w;
+  vec4 lc = uMaskAdj3[0] * mw.x + uMaskAdj3[1] * mw.y + uMaskAdj3[2] * mw.z + uMaskAdj3[3] * mw.w;
+  // lc = dehaze, texture, glow
   // la = exposure(stops), contrast, saturation, warmth; lb = clarity, tint, highlights, shadows
 
   // 1 · LIGHT: exposure, highlights/shadows, contrast, whites/blacks, brightness, curves
@@ -252,15 +328,36 @@ void main() {
 
   // 4 · DETAIL: noise reduction, dehaze, clarity, texture, sharpen
   c += dNR;
-  if (uDehaze > 0.0) {
-    float t = 1.0 - uDehaze * 0.9 * bB.a;
+  float dh = clamp(uDehaze + lc.x, -1.0, 1.0), tx = clamp(uTex + lc.y, -1.0, 1.0);
+  if (dh > 0.0) {
+    float t = 1.0 - dh * 0.9 * bB.a;
     c = clamp((c - 0.92 * (1.0 - t)) / max(t, 0.35), 0.0, 1.0);
-  } else if (uDehaze < 0.0) c = mix(c, vec3(0.78), -uDehaze * 0.35);
+  } else if (dh < 0.0) c = mix(c, vec3(0.78), -dh * 0.35);
   float cl = uClarity + lb.x;
   if (cl != 0.0) { y = luma(c); c += detail * cl * 1.6 * (1.0 - abs(y - 0.5) * 1.6); }
-  if (uTex > 0.0) c += dTex * uTex * 1.4; else if (uTex < 0.0) c += dSmooth * (-uTex * 0.7);
+  if (tx > 0.0) c += dTex * tx * 1.4; else if (tx < 0.0) c += dSmooth * (-tx * 0.7);
   if (uSharp > 0.0) c += dSharp * uSharp * 2.0;
   c = clamp(c, 0.0, 1.0);
+
+  // gradient map: dark, middle and light parts each get a colour of their own
+  if (uGmap > 0.0) {
+    float gy = luma(c);
+    c = mix(c, gy < 0.5 ? mix(uGmapC[0], uGmapC[1], gy * 2.0) : mix(uGmapC[1], uGmapC[2], gy * 2.0 - 1.0), uGmap);
+  }
+  // glow: light spreading from the bright parts (small lamps, the light at the end of a path)
+  if (uGlowOn > 0.5) {
+    float gk = clamp(uGlow + lc.z, 0.0, 1.0);
+    vec3 gl = (texture2D(uGlowA, uv).rgb * 0.9 + texture2D(uGlowB, uv).rgb * 1.3) * exp2((uExp + la.x) * 0.45);
+    gl *= vec3(1.0 + temp * 0.08, 1.0, 1.0 - temp * 0.08);
+    c = 1.0 - (1.0 - c) * (1.0 - clamp(gl * gk * (1.0 - 0.55 * smoothstep(0.55, 1.0, luma(c))), 0.0, 0.92));
+  }
+
+  // halation: the red-orange ring that bright edges leave on film
+  if (uHala > 0.0) {
+    float hb = luma(texture2D(uGlowA, uv).rgb) * 1.5 + luma(texture2D(uGlowB, uv).rgb) * 0.8;
+    float edge = clamp(hb, 0.0, 1.0) * (1.0 - smoothstep(0.45, 0.95, luma(raw)));
+    c = 1.0 - (1.0 - c) * (1.0 - vec3(1.0, 0.3, 0.08) * edge * uHala * 0.85);
+  }
 
   // 5 · EFFECTS: fade, vignette, grain
   c = mix(c, c * 0.86 + 0.1, uFade);
@@ -274,6 +371,14 @@ void main() {
 
   // 6 · FILTER: the preset look, last, at its strength
   if (uLutAmt > 0.0) c = mix(c, lut(c), uLutAmt);
+
+  // dither: a fine dot pattern between a few tones
+  if (uDither > 0.0) {
+    float cell = max(1.0, m / 820.0);
+    vec2 d = floor(vUv * uOut / cell);
+    float th = bayer2(d * 0.5) * 0.25 + bayer2(d) + 0.03;
+    c = mix(c, clamp(floor(c * 4.0 + th) / 4.0, 0.0, 1.0), uDither * clamp(m / 700.0, 0.0, 1.0) * 0.8);
+  }
 
   if (uShowMask > -0.5) {
     float w = uShowMask < 0.5 ? mw.x : uShowMask < 1.5 ? mw.y : uShowMask < 2.5 ? mw.z : mw.w;
@@ -417,10 +522,10 @@ export function loadLutImage(name) {
   return lutImages.get(name);
 }
 
-const MAIN_U = ['uImg', 'uLut', 'uCurve', 'uBlurA', 'uBlurB', 'uSeg', 'uBrush', 'uM', 'uTap', 'uOut', 'uAspect', 'uSeed',
+const MAIN_U = ['uImg', 'uLut', 'uCurve', 'uBlurA', 'uBlurB', 'uSeg', 'uBrush', 'uGlowA', 'uGlowB', 'uStreak', 'uM', 'uTap', 'uOut', 'uAspect', 'uSeed',
   'uExp', 'uCon', 'uHi', 'uSh', 'uTemp', 'uTint', 'uSat', 'uVib', 'uSharp', 'uGrain', 'uVig', 'uFade', 'uLutAmt',
   'uClarity', 'uDehaze', 'uNR', 'uCurveOn', 'uHslOn', 'uBokeh', 'uBgExp', 'uSegOn', 'uShowMask',
-  'uHsl', 'uSplitSh', 'uSplitHi', 'uSplitBal', 'uSplitMid', 'uSplitGlobal', 'uSplitBlend', 'uBri', 'uWhi', 'uBlk', 'uTex', 'uMaskType', 'uMaskA', 'uMaskB', 'uMaskAdj', 'uMaskAdj2'];
+  'uHsl', 'uSplitSh', 'uSplitHi', 'uSplitBal', 'uSplitMid', 'uSplitGlobal', 'uSplitBlend', 'uBri', 'uWhi', 'uBlk', 'uTex', 'uMaskType', 'uMaskA', 'uMaskB', 'uMaskAdj', 'uMaskAdj2', 'uMaskAdj3', 'uTexOn', 'uGlow', 'uGlowOn', 'uStreakOn', 'uGmap', 'uGmapC', 'uHala', 'uDither', 'uMaskSub'];
 
 function hueRGB(h) { // fully saturated hue → rgb offset from grey
   const f = n => { const k = (n + h / 30) % 12; return 0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1)); };
@@ -446,6 +551,7 @@ export class Renderer {
     this.pMain = this._prog(VS_OUT, FS_MAIN, MAIN_U);
     this.pDown = this._prog(VS_FBO, FS_DOWN, ['uSrc', 'uStep', 'uDark']);
     this.pBlur = this._prog(VS_FBO, FS_BLUR, ['uSrc', 'uDir']);
+    this.pBright = this.pStreak = this.pOver = null; this.hasGlow = null; this.streakKey = null; // made when a photo first uses them
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
@@ -521,7 +627,7 @@ export class Renderer {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     }
     this.W = W; this.H = H;
-    this._blurs();
+    this._blurs(); this.hasGlow = null; this.streakKey = null;
     dlog('gl', `renderer #${this.id}: image ${W}×${H}, GL error ${gl.getError()}, lost ${gl.isContextLost()}`);
   }
 
@@ -541,6 +647,58 @@ export class Renderer {
     this.blurA = this.tA2.tex; this.blurB = this.tB.tex;
   }
 
+  // Light spread of the bright parts: A ≈ close to the lamp, B ≈ wide. Once per photo, only when used.
+  _glow(streaks) {
+    const key = streaks ? this.streakKey : 'plain';
+    if (this.hasGlow === key) return;
+    const gl = this.gl, s = long => { const k = long / Math.max(this.W, this.H); return [Math.max(2, Math.round(this.W * k)), Math.max(2, Math.round(this.H * k))]; };
+    this.pBright ||= this._prog(VS_FBO, FS_BRIGHT, ['uSrc', 'uStep', 'uBias']);
+    const [aw, ah] = s(256), [bw, bh] = s(64);
+    this.gA = this._target(aw, ah, this.gA); this.gA2 = this._target(aw, ah, this.gA2);
+    this.gB = this._target(bw, bh, this.gB); this.gB2 = this._target(bw, bh, this.gB2);
+    let src = this.imgTex;
+    if (streaks) { // the streaks shine too
+      this.pOver ||= this._prog(VS_FBO, FS_OVER, ['uSrc', 'uStreak']);
+      this.gC = this._target(...s(1024), this.gC);
+      this._pass(this.pOver, this.gC, this.imgTex, u => this._bind(u.uStreak, 1, this.sT.tex));
+      src = this.gC.tex;
+    }
+    this._pass(this.pBright, this.gA, src, u => { gl.uniform2f(u.uStep, 1 / aw / 4, 1 / ah / 4); gl.uniform1f(u.uBias, this.gl2 && !streaks ? -2 : 0); });
+    this._pass(this.pBlur, this.gA2, this.gA.tex, u => gl.uniform2f(u.uDir, 1 / aw, 0));
+    this._pass(this.pBlur, this.gA, this.gA2.tex, u => gl.uniform2f(u.uDir, 0, 1 / ah));
+    this._pass(this.pDown, this.gB2, this.gA.tex, u => { gl.uniform2f(u.uStep, 1 / bw / 4, 1 / bh / 4); gl.uniform1f(u.uDark, 0); });
+    for (const st of [1, 1.7]) {
+      this._pass(this.pBlur, this.gB, this.gB2.tex, u => gl.uniform2f(u.uDir, st / bw, 0));
+      this._pass(this.pBlur, this.gB2, this.gB.tex, u => gl.uniform2f(u.uDir, 0, st / bh));
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.hasGlow = key;
+  }
+  _bind(loc, unit, tex) { const gl = this.gl; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(loc, unit); }
+
+  // Draws the streak layer when something about it changed. False = no streaks on this photo.
+  _streaks(e, masks, outLong) {
+    const t = e.streak, painted = m => m.type === 'ai' || m.type === 'brush', i = masks.findIndex(m => m.id === t?.mask && painted(m));
+    if (!t || t.a <= 0 || t.len <= 0 || i < 0) return false;
+    this._syncBrush(masks);
+    const sel = [0, 0, 0, 0], minus = [0, 0, 0, 0], long = clamp(Math.round(outLong / 128) * 128, 1024, 1664);
+    sel[i] = 1; masks.forEach((m, j) => { if (j !== i && painted(m) && t.minus?.includes(m.id)) minus[j] = 1; });
+    const key = JSON.stringify([t, i, masks[i].invert, minus, long]) + this.brushKey.length + this.brushVer;
+    if (key === this.streakKey) return true;
+    const gl = this.gl, k = Math.min(long, Math.max(this.W, this.H)) / Math.max(this.W, this.H), A = this.W / this.H, a = (t.ang * Math.PI) / 180;
+    this.pStreak ||= this._prog(VS_FBO, FS_STREAK, ['uSrc', 'uBrush', 'uSel', 'uMinus', 'uDir', 'uAspect', 'uLen', 'uVary', 'uEnds', 'uAmt', 'uSeed', 'uInv']);
+    this.sT = this._target(Math.round(this.W * k), Math.round(this.H * k), this.sT);
+    this._pass(this.pStreak, this.sT, this.imgTex, u => {
+      this._bind(u.uBrush, 6, this.brushTex);
+      gl.uniform4f(u.uSel, ...sel); gl.uniform4f(u.uMinus, ...minus); gl.uniform2f(u.uDir, Math.cos(a), Math.sin(a));
+      gl.uniform1f(u.uAspect, A); gl.uniform1f(u.uLen, (t.len / 100) * Math.max(A, 1)); gl.uniform1f(u.uVary, t.vary / 100);
+      gl.uniform1f(u.uEnds, t.ends / 100); gl.uniform1f(u.uAmt, t.a / 100); gl.uniform1f(u.uSeed, 3.7); gl.uniform1f(u.uInv, masks[i].invert ? 1 : 0);
+    });
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.streakKey = key;
+    return true;
+  }
+
   releaseImage() {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.imgTex);
@@ -548,7 +706,7 @@ export class Renderer {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
     this.W = this.H = 1;
     this.setSeg(null);
-    this.brushKey = ''; this.hasBrush = false;
+    this.brushKey = ''; this.hasBrush = false; this.hasGlow = null; this.streakKey = null;
   }
 
   async setLut(name) {
@@ -575,7 +733,7 @@ export class Renderer {
   _syncBrush(masks) {
     const key = JSON.stringify(masks.map(m => (m.type === 'brush' ? m.strokes : m.type === 'ai' ? m.ai?.d : null))) + this.W + 'x' + this.H;
     if (key === this.brushKey) return;
-    this.brushKey = key;
+    this.brushKey = key; this.brushVer = (this.brushVer || 0) + 1;
     const r = rasterBrushes(masks, this.W, this.H);
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, this.brushTex);
@@ -588,6 +746,9 @@ export class Renderer {
   // (before/after); `crop` overrides the stored crop; `showMask` tints mask i.
   render(e, outW, outH, { neutral = false, crop = e.geo.crop, seed = 0, showMask = -1 } = {}) {
     const gl = this.gl, { p, u } = this.pMain, c = this.canvas;
+    const streakOn = !neutral && this._streaks(e, e.masks.slice(0, 4), Math.max(outW, outH));
+    const lightOn = !neutral && (e.glow > 0 || e.halation > 0 || e.masks.slice(0, 4).some(m => m.adj?.glow > 0));
+    if (lightOn) this._glow(streakOn);
     if (c.width !== outW || c.height !== outH) { c.width = outW; c.height = outH; }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.useProgram(p);
@@ -609,6 +770,11 @@ export class Renderer {
     gl.uniform1f(u.uVig, v('vignette')); gl.uniform1f(u.uFade, v('fade'));
     gl.uniform1f(u.uClarity, v('clarity')); gl.uniform1f(u.uDehaze, v('dehaze')); gl.uniform1f(u.uNR, v('nr'));
     gl.uniform1f(u.uBri, v('brightness')); gl.uniform1f(u.uWhi, v('whites')); gl.uniform1f(u.uBlk, v('blacks')); gl.uniform1f(u.uTex, v('texture'));
+    gl.uniform1f(u.uTexOn, n && (e.texture || e.masks.slice(0, 4).some(m => m.adj?.texture)) ? 1 : 0);
+    gl.uniform1f(u.uGlow, v('glow')); gl.uniform1f(u.uGlowOn, lightOn ? 1 : 0);
+    gl.uniform1f(u.uStreakOn, streakOn ? 1 : 0); gl.uniform1f(u.uHala, v('halation')); gl.uniform1f(u.uDither, v('dither'));
+    gl.uniform1f(u.uGmap, (n * (e.gmap?.a || 0)) / 100);
+    gl.uniform3fv(u.uGmapC, (e.gmap?.c || DEFAULT_EDITS.gmap.c).flatMap(h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255)));
     gl.uniform1f(u.uLutAmt, n && e.preset && this.lutName === e.preset ? e.strength / 100 : 0);
     // curves
     const cd = n ? curvesData(e.curves) : null;
@@ -636,7 +802,7 @@ export class Renderer {
     // masks
     const masks = n ? e.masks.slice(0, 4) : [];
     if (masks.some(m => m.type === 'brush' || m.type === 'ai')) this._syncBrush(masks);
-    const T = new Float32Array(4), MA = new Float32Array(16), MB = new Float32Array(16), J1 = new Float32Array(16), J2 = new Float32Array(16);
+    const T = new Float32Array(4), MA = new Float32Array(16), MB = new Float32Array(16), J1 = new Float32Array(16), J2 = new Float32Array(16), J3 = new Float32Array(16), SB = new Float32Array(16);
     masks.forEach((m, i) => {
       T[i] = { brush: 1, ai: 1, radial: 2, linear: 3 }[m.type] || 0;
       if (m.type === 'radial') { const r = m.radial; MA.set([r.cx, r.cy, r.rx, r.ry], i * 4); MB.set([r.rot || 0, clamp(r.feather ?? 0.5, 0.02, 1), m.invert ? 1 : 0, 0], i * 4); }
@@ -645,12 +811,15 @@ export class Renderer {
       const j = m.adj || {};
       J1.set([(j.exposure || 0) / 50, (j.contrast || 0) / 100, (j.saturation || 0) / 100, (j.warmth || 0) / 100], i * 4);
       J2.set([(j.clarity || 0) / 100, (j.tint || 0) / 100, (j.highlights || 0) / 100, (j.shadows || 0) / 100], i * 4);
+      J3.set([(j.dehaze || 0) / 100, (j.texture || 0) / 100, (j.glow || 0) / 100, 0], i * 4);
+      if (m.minus?.length) masks.forEach((o, q) => { if (q !== i && m.minus.includes(o.id)) SB[i * 4 + q] = 1; });
     });
     gl.uniform1fv(u.uMaskType, T); gl.uniform4fv(u.uMaskA, MA); gl.uniform4fv(u.uMaskB, MB);
-    gl.uniform4fv(u.uMaskAdj, J1); gl.uniform4fv(u.uMaskAdj2, J2);
+    gl.uniform4fv(u.uMaskAdj, J1); gl.uniform4fv(u.uMaskAdj2, J2); gl.uniform4fv(u.uMaskAdj3, J3); gl.uniform4fv(u.uMaskSub, SB);
     gl.uniform1f(u.uShowMask, showMask);
     // textures
-    const units = [['uImg', this.imgTex], ['uLut', this.lutTex], ['uCurve', this.curveTex], ['uBlurA', this.blurA], ['uBlurB', this.blurB], ['uSeg', this.segTex], ['uBrush', this.brushTex]];
+    const units = [['uImg', this.imgTex], ['uLut', this.lutTex], ['uCurve', this.curveTex], ['uBlurA', this.blurA], ['uBlurB', this.blurB], ['uSeg', this.segTex], ['uBrush', this.brushTex],
+      ['uGlowA', lightOn ? this.gA.tex : this.lutTex], ['uGlowB', lightOn ? this.gB2.tex : this.lutTex], ['uStreak', streakOn ? this.sT.tex : this.lutTex]];
     units.forEach(([name, tex], i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(u[name], i); });
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     return c;

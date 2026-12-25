@@ -1,8 +1,9 @@
 // Editor tabs for the creative tools — Frames, Stickers (with cut-outs and
 // drawing), Text, Effects and Size — plus the layer gestures (drag, pinch,
 // two-finger rotate, tap to edit) and "Revert to original". Mixed into Editor.
-import { $, clamp, icon, toast, uid, makeCanvas, freeCanvas, openSheet, confirmSheet, canvasToBlob, esc, store, decodeBitmap, dimsOf } from './util.js';
-import { normalizeEdits, isNeutral, outputSize, DEFAULT_EDITS } from './gl.js';
+import { $, clamp, icon, toast, uid, makeCanvas, freeCanvas, openSheet, confirmSheet, canvasToBlob, esc, store, decodeBitmap, dimsOf, snack } from './util.js';
+import { normalizeEdits, isNeutral, outputSize, DEFAULT_EDITS, MASK_ADJ } from './gl.js';
+import { packCutout, unpackGrid, selectTrees, streakAngle, GRID_NAME } from './aimask.js';
 import { FRAMES, FRAME_CATS, frameById, FX, DUO_PAIRS, MOTION_DIRS, SIZES, sizeDims, SAFE, composeBase, photoRect, remapLayers, applyFx, photoTones, frameStroke, frameHairline, lumOf, drawLayers, layerBox, hitLayer, setAssetListener, assetImage, rememberAsset, contrastInk, stickerAspect } from './creative.js';
 import { STICKER_CATS, STICKERS } from './stickers.js';
 import { FONTS, fontCss, loadFont } from './fonts.js';
@@ -22,6 +23,10 @@ const stickerUrls = new Map();
 const stickerUrl = key => { if (!stickerUrls.has(key)) stickerUrls.set(key, URL.createObjectURL(new Blob([STICKERS[key]], { type: 'image/svg+xml' }))); return stickerUrls.get(key); };
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
 const btn = (cls, html, fn, label) => { const b = el('button', cls, html); if (label) b.setAttribute('aria-label', label); b.onclick = fn; return b; };
+
+const maskName = m => (m.type === 'ai' ? GRID_NAME[m.ai?.kind] || 'Subject' : `${m.type[0].toUpperCase()}${m.type.slice(1)}`);
+// ready colours for the gradient map's dark, middle and light parts
+const GMAP_INKS = [['#1b1464', '#0b1d3a', '#2d0b4e', '#0b3d2e', '#3a0d12', '#111111'], ['#8e3fd0', '#3f6fd0', '#d0457e', '#2f9e8f', '#c8643c', '#808080'], ['#ffd84a', '#ffb37a', '#ffe9c4', '#a8f0d8', '#ff9ecb', '#ffffff']];
 
 export const creativeMethods = {
   _initCreative() {
@@ -569,7 +574,8 @@ export const creativeMethods = {
 
   // ---------------------------------------------------------- effects
   _fxUI() {
-    const defs = [...FX.map(([k, n]) => [`fx.${k}`, n, 0, 100]), ['bokeh', 'Blur background', 0, 100], ['vignette', 'Vignette', -100, 100], ['grain', 'Grain', 0, 100], ['fade', 'Fade', 0, 100]];
+    const defs = [...FX.map(([k, n]) => [`fx.${k}`, n, 0, 100]), ['bokeh', 'Blur background', 0, 100], ['vignette', 'Vignette', -100, 100], ['grain', 'Grain', 0, 100], ['fade', 'Fade', 0, 100],
+      ['streak.a', 'Streaks', 0, 100], ['gmap.a', 'Gradient map', 0, 100], ['halation', 'Halation', 0, 100], ['dither', 'Dither', 0, 100]];
     this._sliders('effects', defs);
     const key = defs.some(d => d[0] === this.sel.effects) ? this.sel.effects : defs[0][0];
     if (key === 'fx.duo') {
@@ -577,6 +583,8 @@ export const creativeMethods = {
       DUO_PAIRS.forEach(([a, b], i) => { const x = btn('duo' + ((this.e.fx.duoPair || 0) === i ? ' on' : ''), '', () => { this.e.fx.duoPair = i; if (!this.e.fx.duo) this.e.fx.duo = 100; this.commit('Duotone colours'); this.setTab('effects'); }, `Duotone ${i + 1}`); x.style.background = `linear-gradient(90deg, ${a}, ${b})`; row.append(x); });
       this.tool.append(row);
     }
+    if (key === 'streak.a') this._streakUI();
+    if (key === 'gmap.a') this._gmapUI();
     if (key === 'fx.motion') this.tool.append(this._segRow(MOTION_DIRS.map(([n, a]) => [a, n]), this.e.fx.motionDir || 0, a => { this.e.fx.motionDir = a; if (!this.e.fx.motion) this.e.fx.motion = 40; this.commit('Motion direction'); this.setTab('effects'); }, 'seg-row chips'));
     if (key === 'bokeh') {
       const note = this._note('');
@@ -586,6 +594,77 @@ export const creativeMethods = {
         note.textContent = state === 'ready' ? 'Blurs what’s behind the person — found on your phone.' : state === 'busy' ? 'Finding the person… (on your phone)' : 'Background blur works on photos of people.';
       });
     }
+  },
+
+  // Tap the thing that moves (or any object): found by the cut-out AI on this phone.
+  // Resolves to a small mask kept with the edit, or null.
+  _tapSubject(title = 'Tap the thing that moves', okText = 'Use this') {
+    const src = this.src, [w0, h0] = dimsOf(src);
+    return openSheet((s, close) => {
+      s.innerHTML = `<h2>${esc(title)}</h2><p data-msg>Tap right on it in the picture.</p><div class="cut-stage tap"><canvas data-photo></canvas><canvas data-cut></canvas><i class="cut-dot" hidden></i></div>
+        <div class="btns"><button class="btn primary" data-ok disabled>${esc(okText)}</button><button class="btn" data-x>Cancel</button></div>`;
+      const pc = $('[data-photo]', s), cc = $('[data-cut]', s), msg = $('[data-msg]', s), ok = $('[data-ok]', s), dot = $('.cut-dot', s), k = Math.min(1, 640 / Math.max(w0, h0));
+      let grid = null, busy = false;
+      pc.width = cc.width = Math.round(w0 * k); pc.height = cc.height = Math.round(h0 * k);
+      pc.getContext('2d').drawImage(src, 0, 0, pc.width, pc.height);
+      $('.cut-stage', s).onclick = async ev => {
+        if (busy) return;
+        const r = pc.getBoundingClientRect(), x = clamp((ev.clientX - r.left) / r.width, 0, 1), y = clamp((ev.clientY - r.top) / r.height, 0, 1);
+        busy = true; ok.disabled = true; grid = null; cc.classList.remove('on');
+        Object.assign(dot.style, { left: `${x * 100}%`, top: `${y * 100}%` }); dot.hidden = false; msg.textContent = 'Finding its shape… (on your phone)';
+        try {
+          const m = await cutoutAt(src, x, y);
+          if (!m || m.coverage < 0.002) throw new Error('nothing');
+          if (m.coverage > 0.7) throw new Error('all');
+          grid = packCutout(m, w0, h0);
+          // show what was found in yellow
+          const g = cc.getContext('2d'), t = makeCanvas(grid.w, grid.h), tg = t.getContext('2d'), id = tg.createImageData(grid.w, grid.h);
+          unpackGrid(grid).forEach((v, i) => id.data.set([255, 207, 51, v * 0.62], i * 4)); tg.putImageData(id, 0, 0);
+          g.clearRect(0, 0, cc.width, cc.height); g.imageSmoothingQuality = 'high'; g.drawImage(t, 0, 0, cc.width, cc.height); freeCanvas(t);
+          cc.classList.add('on'); ok.disabled = false;
+          msg.textContent = 'Yellow is what will move. Not right? Tap another spot.';
+        } catch (e) { grid = null; msg.textContent = /timed out|failed|load/i.test(e?.message || '') ? 'The cut-out tool couldn’t start on this phone.' : 'No clear object there — tap right on the thing itself.'; }
+        busy = false; dot.hidden = true;
+      };
+      $('[data-x]', s).onclick = () => close(null);
+      ok.onclick = () => close(grid);
+    }).then(g => g || null);
+  },
+  _gridMask(kind, grid, adj = {}) { return { id: uid(), type: 'ai', invert: false, ai: { kind, ...grid }, adj: { ...Object.fromEntries(MASK_ADJ.map(k => [k, 0])), ...adj } }; },
+  // Streaks from the Effects tab: tap the object, keep the streaks off the trees.
+  async _pickStreak() {
+    const free = 4 - this.e.masks.filter(m => m.id !== this.e.streak.mask).length;
+    if (free < 1) { toast('All 4 mask places are in use — delete one in Adjust › Masks first', 3200); return; }
+    const grid = await this._tapSubject();
+    if (!grid || !this.small) return;
+    const W = this.small.width, H = this.small.height, way = streakAngle(this.small, W, H, grid);
+    this.e.masks = this.e.masks.filter(m => m.id !== this.e.streak.mask);
+    const m = this._gridMask('tap', grid), trees = free > 1 && !this.e.masks.some(x => x.ai?.kind === 'trees') ? selectTrees(this.small, W, H, grid) : null;
+    this.e.masks.push(m);
+    if (trees) this.e.masks.push(this._gridMask('trees', trees));
+    this.e.streak = { ...this.e.streak, a: this.e.streak.a || 100, ang: way.ang, mask: m.id, minus: this.e.masks.filter(x => x.ai?.kind === 'trees').map(x => x.id) };
+    this.maskIdx = this.e.masks.length - 1;
+    this.commit('Motion streaks'); this.setTab('effects');
+  },
+  _streakUI() {
+    const s = this.e.streak, on = this.e.masks.some(m => m.id === s.mask), row = el('div', 'opt-row');
+    row.append(btn('opt' + (on ? '' : ' on'), `${icon('hand')}<span>${on ? 'Tap another object' : 'Tap the thing that moves'}</span>`, () => this._pickStreak()));
+    if (on) row.append(btn('opt', `${icon('mirror')}<span>Other way</span>`, () => { s.ang = s.ang > 0 ? s.ang - 180 : s.ang + 180; this.commit('Streaks: other way'); this.setTab('effects'); }));
+    this.tool.append(row);
+    if (!on) { this.tool.append(this._note('A car, a gondola, a skier: tap it, and Lens pulls it into long streaks. Trees stay clean.')); return; }
+    const others = this.e.masks.filter(m => m.id !== s.mask && (m.type === 'ai' || m.type === 'brush'));
+    if (others.length) {
+      const r = el('div', 'opt-row'); r.append(el('span', 'opt-label', 'Keep off'));
+      for (const m of others) r.append(btn('opt' + (s.minus.includes(m.id) ? ' on' : ''), esc(maskName(m)), () => { s.minus = s.minus.includes(m.id) ? s.minus.filter(x => x !== m.id) : [...s.minus, m.id]; this.commit('Streaks: keep off'); this.setTab('effects'); }));
+      this.tool.append(r);
+    }
+    for (const [k, label, lo, hi] of [['len', 'Length', 0, 100], ['ang', 'Direction', -180, 180], ['vary', 'Uneven', 0, 100], ['ends', 'Bright ends', 0, 100]])
+      this.tool.append(this._slider(label, () => s[k], v => (s[k] = v), lo, hi, 1, null, () => (k === 'ang' ? 0 : DEFAULT_EDITS.streak[k]), 'Streaks '));
+  },
+  _gmapUI() {
+    const g = this.e.gmap, i = this.sel.gmap ?? 0, names = ['Shadows', 'Midtones', 'Highlights'], row = el('div', 'opt-row');
+    names.forEach((n, j) => row.append(btn('opt' + (i === j ? ' on' : ''), `<i class="gm-dot" style="background:${g.c[j]}"></i><span>${n}</span>`, () => { this.sel.gmap = j; this.setTab('effects'); })));
+    this.tool.append(row, this._colorRow(() => g.c[i], c => { g.c = g.c.map((x, j) => (j === i ? c : x)); if (!g.a) g.a = 65; }, names[i], () => this.setTab('effects'), { palette: GMAP_INKS[i] }));
   },
 
   // ---------------------------------------------------------- size
@@ -635,21 +714,6 @@ export const creativeMethods = {
     });
   },
 };
-
-// Bottom snackbar with one action, gone after `ms`.
-let snackTimer = 0;
-export function snack(text, action, fn, ms = 5000) {
-  const s = $('#snack');
-  s.innerHTML = `<span></span><button></button><i></i>`;
-  s.firstChild.textContent = text;
-  const b = s.querySelector('button'); b.textContent = action;
-  const hide = () => { s.classList.remove('show'); clearTimeout(snackTimer); };
-  b.onclick = () => { hide(); fn(); };
-  s.style.setProperty('--ms', `${ms}ms`);
-  s.classList.remove('show'); void s.offsetWidth; s.classList.add('show');
-  clearTimeout(snackTimer); snackTimer = setTimeout(hide, ms);
-}
-export const hideSnack = () => { clearTimeout(snackTimer); $('#snack')?.classList.remove('show'); };
 
 function cloneC(src) { const c = makeCanvas(src.width, src.height); c.getContext('2d').drawImage(src, 0, 0); return c; }
 

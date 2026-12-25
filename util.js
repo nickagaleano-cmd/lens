@@ -186,6 +186,21 @@ export function openSheet(build) {
   });
 }
 
+// Bottom snackbar with one action, gone after `ms`.
+let snackTimer = 0;
+export function snack(text, action, fn, ms = 5000) {
+  const s = $('#snack');
+  s.innerHTML = `<span></span><button></button><i></i>`;
+  s.firstChild.textContent = text;
+  const b = s.querySelector('button'); b.textContent = action;
+  const hide = () => { s.classList.remove('show'); clearTimeout(snackTimer); };
+  b.onclick = () => { hide(); fn(); };
+  s.style.setProperty('--ms', `${ms}ms`);
+  s.classList.remove('show'); void s.offsetWidth; s.classList.add('show');
+  clearTimeout(snackTimer); snackTimer = setTimeout(hide, ms);
+}
+export const hideSnack = () => { clearTimeout(snackTimer); $('#snack')?.classList.remove('show'); };
+
 export function confirmSheet(title, message, okLabel = 'Delete', danger = true) {
   return openSheet((s, close) => {
     s.innerHTML = `<h2></h2><p></p><div class="btns"><button class="btn ${danger ? 'danger' : 'primary'}" data-ok></button><button class="btn" data-cancel>Cancel</button></div>`;
@@ -372,6 +387,7 @@ const P = {
   box: '<path d="M4 7.5l8-4 8 4v9l-8 4-8-4z"/><path d="M4 7.5l8 4 8-4M12 11.5v9"/>',
   download: '<path d="M12 3.5v12M7.5 11l4.5 4.5 4.5-4.5M4.5 20h15"/>',
   upload: '<path d="M12 16V4M7.5 8.5L12 4l4.5 4.5M4.5 20h15"/>',
+  tree: '<path d="M12 3.5l5 7h-2.5l4 6h-13l4-6H7z"/><path d="M12 16.5v4"/>',
   brush: '<path d="M19.5 4.5l-9 9M9 13.5c-2.5 0-4 1.5-4 4 0 1.2-.8 2-1.5 2.5 3.5.5 7-1 7-4.5z"/>',
   radial: '<circle cx="12" cy="12" r="8" stroke-dasharray="2.5 2.5"/><circle cx="12" cy="12" r="3.5"/>',
   linear: '<path d="M3 8h18M3 16h18" /><path d="M12 4v16" stroke-dasharray="2 2.5"/>',

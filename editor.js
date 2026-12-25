@@ -1,18 +1,18 @@
 // Non-destructive editor. The full-resolution original is the GPU texture
 // (mipmapped), the preview is rendered at screen resolution, and the stored
 // result is only the settings object — re-editable forever.
-import { $, $$, clamp, icon, toast, uid, makeCanvas, freeCanvas, confirmSheet, askText, openSheet, canvasToBlob, onTaps, esc, dimsOf } from './util.js';
+import { $, $$, clamp, icon, toast, uid, makeCanvas, freeCanvas, confirmSheet, askText, openSheet, canvasToBlob, onTaps, esc, dimsOf, hideSnack } from './util.js';
 import { Renderer, withShared, outputSize, geoInfo, geoAffine, normalizeEdits, isNeutral, LOOK_KEYS, HSL_COLORS, MASK_ADJ, DEFAULT_EDITS } from './gl.js';
 import { applyFx, composeBase, isCreativeNeutral, preloadLayers } from './creative.js';
-import { creativeMethods, hideSnack } from './creative-ui.js';
+import { creativeMethods } from './creative-ui.js';
 import { PRESETS, LIGHT, COLOR, SPLIT, GRADE_WHEELS, DETAIL, SECTION_KEYS, PORTRAIT, loadCustomPresets, saveCustomPreset, deleteCustomPreset, applyLook, presetName } from './presets.js';
 import { analyzeStill, segmentPerson, analyzeStyle } from './vision.js';
-import { STYLES, styleName, measure, recipe, applyStyle, enhancedIn, setStrength, removeStyle } from './styles.js';
+import { STYLES, styleName, suggestStyle, measure, recipe, applyStyle, enhancedIn, setStrength, removeStyle } from './styles.js';
 import { seedFor, loadMask, makeDerived } from './render.js';
 import { CurveEditor } from './curves.js';
 import { MaskOverlay, newMask } from './masks.js';
 import { putMask, kvGet, kvSet, addPhoto, savePhoto, getOriginal, getMask, pack } from './db.js';
-import { selectSubject, selectSky } from './aimask.js';
+import { selectSubject, selectSky, selectCanopy, selectPeak, selectFacade, selectLights, selectTrees, streakAngle, GRID_NAME } from './aimask.js';
 import { autoLook } from './enhance.js';
 import { dlog, dset } from './diag.js';
 import { FULL as FULL_CROP, geoKeyOf, sameCrop, isFull, smartValid, pickFrame } from './frames.js';
@@ -27,7 +27,9 @@ const TABS = [['adjust', 'Adjust', 'sliders'], ['presets', 'Filters', 'filters']
 const ADJ = [['light', 'Light'], ['color', 'Color'], ['grade', 'Grading'], ['masks', 'Masks'], ['detail', 'Detail'], ['portrait', 'Portrait'], ['crop', 'Crop']];
 const SECTION_NAME = Object.fromEntries([...TABS, ...ADJ].map(([id, n]) => [id, n]));
 const topOf = t => (ADJ.some(a => a[0] === t) ? 'adjust' : t);
-const ADJ_LABEL = { exposure: 'Exposure', contrast: 'Contrast', saturation: 'Saturation', warmth: 'Warmth', clarity: 'Clarity', tint: 'Tint', highlights: 'Highlights', shadows: 'Shadows' };
+const ADJ_LABEL = { exposure: 'Exposure', contrast: 'Contrast', saturation: 'Saturation', warmth: 'Warmth', clarity: 'Clarity', tint: 'Tint', highlights: 'Highlights', shadows: 'Shadows', dehaze: 'Dehaze', texture: 'Texture', glow: 'Glow' };
+// a photo remembers its reference pack by id; the styles go by what kind of place it is
+const packKind = id => import('./refs.js').then(async R => { await R.loadRefs(); return R.packById(id)?.kind || null; }).catch(() => null);
 const getP = (o, k) => k.split('.').reduce((a, p) => a?.[p], o);
 const setP = (o, k, v) => { const ps = k.split('.'), last = ps.pop(); ps.reduce((a, p) => a[p], o)[last] = v; };
 
@@ -91,7 +93,7 @@ export class Editor {
     await this._gpu();
     this.custom = await loadCustomPresets().catch(() => []);
     this.ratio = 'free'; this.maskIdx = this.e.masks.length ? 0 : -1;
-    this.styleInfo = null; this.styleThumbs = new Map(); this.styleBusy = null; this.showOriginal = false; this._syncOv();
+    this.styleInfo = null; this.tapped = null; this.styleThumbs = new Map(); this.styleBusy = null; this.showOriginal = false; this._syncOv();
     this.thumbs = new Map(); this.frameThumbs = null; this.frameThumbKey = null; this.tones = null;
     this.selId = null; this.stkSeg = 'stickers'; this.pickFn = null; this.adjSub = 'light';
     // fonts and stickers used by this photo, so the first preview is complete
@@ -674,7 +676,7 @@ export class Editor {
     this.e.masks.forEach((m, j) => {
       const b = document.createElement('button');
       b.className = 'opt' + (j === this.maskIdx ? ' on' : '');
-      const kind = m.type === 'ai' ? (m.ai?.kind === 'sky' ? 'Sky' : 'Subject') : `${m.type[0].toUpperCase()}${m.type.slice(1)}`;
+      const kind = m.type === 'ai' ? GRID_NAME[m.ai?.kind] || 'Subject' : `${m.type[0].toUpperCase()}${m.type.slice(1)}`;
       b.textContent = `${j + 1} · ${kind}`;
       b.onclick = () => { this.maskIdx = j; this.setTab('masks'); };
       top.append(b);
@@ -685,21 +687,30 @@ export class Editor {
       b.className = 'opt'; b.innerHTML = `${icon(ic)}<span>${label}</span>`;
       b.disabled = this.e.masks.length >= 4;
       b.onclick = async () => {
-        toast(kind === 'sky' ? 'Finding the sky…' : 'Finding the subject…', 8000);
-        const grid = await Promise.resolve().then(() => (kind === 'sky' ? selectSky(this.small, this.small.width, this.small.height) : selectSubject(this.small, this.small.width, this.small.height))).catch(() => null);
-        if (!grid) { toast(kind === 'sky' ? 'No sky found in this photo' : 'No clear subject found — try Brush'); return; }
+        toast(`Finding the ${kind}…`, 8000);
+        const grid = await Promise.resolve().then(() => (kind === 'sky' ? selectSky(this.small, this.small.width, this.small.height) : kind === 'trees' ? selectTrees(this.small, this.small.width, this.small.height) : selectSubject(this.small, this.small.width, this.small.height))).catch(() => null);
+        if (!grid) { toast(kind === 'sky' ? 'No sky found in this photo' : kind === 'trees' ? 'No trees found in this photo' : 'No clear subject found — try Tap object'); return; }
         const m = newMask('ai');
         m.ai = { kind, ...grid };
-        if (kind === 'sky') Object.assign(m.adj, { exposure: -20, saturation: 15 }); else Object.assign(m.adj, { exposure: 15 });
+        if (kind === 'sky') Object.assign(m.adj, { exposure: -20, saturation: 15 }); else if (kind === 'trees') m.adj.exposure = 0; else Object.assign(m.adj, { exposure: 15 });
         this.e.masks.push(m); this.maskIdx = this.e.masks.length - 1;
-        this.commit(kind === 'sky' ? 'Select sky' : 'Select subject');
+        this.commit(`Select ${kind}`);
         this.showMask = true; this.setTab('masks');
-        toast(kind === 'sky' ? 'Sky selected — adjust it with the sliders' : 'Subject selected — adjust it with the sliders', 2200);
+        toast(`${kind[0].toUpperCase()}${kind.slice(1)} selected — adjust with the sliders`, 2200);
         setTimeout(() => { this.showMask = false; if (this.tab === 'masks') this.setTab('masks'); }, 1500);
       };
       top.append(b);
     };
-    ai('subject', 'person', 'Subject'); ai('sky', 'sun', 'Sky');
+    ai('subject', 'person', 'Subject'); ai('sky', 'sun', 'Sky'); ai('trees', 'tree', 'Trees');
+    const tapB = document.createElement('button');
+    tapB.className = 'opt'; tapB.innerHTML = `${icon('hand')}<span>Tap object</span>`; tapB.disabled = this.e.masks.length >= 4;
+    tapB.onclick = async () => {
+      const grid = await this._tapSubject('Tap an object to select it', 'Select it');
+      if (!grid || !this.small) return;
+      this.e.masks.push(this._gridMask('tap', grid, { exposure: 15 })); this.maskIdx = this.e.masks.length - 1;
+      this.commit('Select tapped object'); this.setTab('masks');
+    };
+    top.append(tapB);
     add('brush', 'brush', 'Brush'); add('radial', 'radial', 'Radial'); add('linear', 'linear', 'Linear');
     this.tool.append(top);
     const m = this.e.masks[this.maskIdx];
@@ -718,11 +729,24 @@ export class Editor {
       tog('Erase', this.overlay.erase, () => { this.overlay.erase = !this.overlay.erase; this.setTab('masks'); });
       tog('Clear', false, () => { m.strokes = []; this.commit('Clear brush'); this.setTab('masks'); });
     }
-    tog('Delete', false, () => { this.e.masks.splice(this.maskIdx, 1); this.maskIdx = Math.min(this.maskIdx, this.e.masks.length - 1); this.commit('Delete mask'); this.setTab('masks'); });
+    tog('Delete', false, () => { this.e.masks.splice(this.maskIdx, 1); for (const o of this.e.masks) if (o.minus) o.minus = o.minus.filter(x => x !== m.id); this.maskIdx = Math.min(this.maskIdx, this.e.masks.length - 1); this.commit('Delete mask'); this.setTab('masks'); });
     this.tool.append(tools);
+    if (this.e.masks.length > 1) {
+      // subtract: this mask lets go wherever the chosen masks cover
+      const sub = document.createElement('div'); sub.className = 'opt-row';
+      sub.innerHTML = '<span class="opt-label">Subtract</span>';
+      this.e.masks.forEach((o, j) => {
+        if (o === m) return;
+        const b = document.createElement('button'), on = m.minus?.includes(o.id);
+        b.className = 'opt' + (on ? ' on' : ''); b.textContent = `− ${j + 1} · ${o.type === 'ai' ? GRID_NAME[o.ai?.kind] || 'Subject' : o.type[0].toUpperCase() + o.type.slice(1)}`;
+        b.onclick = () => { m.minus = on ? m.minus.filter(x => x !== o.id) : [...(m.minus || []), o.id]; if (!m.minus.length) delete m.minus; this.commit(on ? 'Stop subtracting' : 'Subtract mask'); this.showMask = true; this.setTab('masks'); setTimeout(() => { this.showMask = false; if (this.tab === 'masks') this.draw(); }, 1200); };
+        sub.append(b);
+      });
+      this.tool.append(sub);
+    }
     if (m.type === 'brush') this.tool.append(this._slider('Brush size', () => this.overlay.brushSize, v => (this.overlay.brushSize = v), 8, 120, 1, null, () => 36));
     if (m.type === 'radial') this.tool.append(this._slider('Feather', () => Math.round(m.radial.feather * 100), v => (m.radial.feather = v / 100), 2, 100, 1, null, () => 50));
-    const defs = MASK_ADJ.map(k => [k, ADJ_LABEL[k], -100, 100]);
+    const defs = MASK_ADJ.map(k => [k, ADJ_LABEL[k], k === 'glow' ? 0 : -100, 100]);
     this._sliders('mask', defs, k => m.adj[k] || 0, (k, v) => (m.adj[k] = v), () => 0, `Mask ${this.maskIdx + 1} `);
   }
 
@@ -770,21 +794,26 @@ export class Editor {
   _styleCtx(extra = {}) {
     const g = this.e.geo;
     return { geoPlain: !g.rot && !g.flip && Math.abs(g.straighten) < 0.05, aspect: this.fullW / this.fullH, masksUsed: this.e.masks.filter(m => !this.e.autoStyle?.maskIds?.includes(m.id)).length,
-      segReady: this.segState === 'ready', letterbox: !!this.e.autoStyle?.letterbox, ...extra };
+      segReady: this.segState === 'ready', letterbox: !!this.e.autoStyle?.letterbox, grids: this.styleInfo?.grids, ...extra };
   }
   _analyzeStyle() {
     return (this.styleBusy ||= (async () => {
       const P = measure(this.small);
       const A = await Promise.race([analyzeStyle(this.small).catch(() => null), new Promise(r => setTimeout(() => r(null), 5000))]);
       if (A) A.aspect = this.small.width / this.small.height;
-      this.styleInfo = { P, A };
+      const s = this.small, grid = f => { try { return f(); } catch { return null; } }, night = P.p50 < 0.3;
+      const sky = grid(() => selectSky(s, s.width, s.height));
+      const grids = { sky, canopy: grid(() => selectCanopy(s, s.width, s.height)), peak: grid(() => selectPeak(s, s.width, s.height, sky)),
+        facade: night && grid(() => selectFacade(s, s.width, s.height)), lights: night && grid(() => selectLights(s, s.width, s.height)) };
+      const m = this.rec.meta || {};
+      this.styleInfo = { P, A, grids, fit: suggestStyle({ nature: m.nature, pack: m.pack && (await packKind(m.pack)), P, A }) };
       this._makeStyleThumbs();
       return this.styleInfo;
     })());
   }
   async _makeStyleThumbs() {
     if (!this.small || !this.styleInfo) return;
-    const size = 112, rec = this.rec, { P, A } = this.styleInfo;
+    const size = 112, rec = this.rec, { P, A, grids } = this.styleInfo;
     const base = structuredClone(this.e);
     removeStyle(base);
     base.masks = []; base.bokeh = 0;
@@ -797,7 +826,7 @@ export class Editor {
         if (this.rec !== rec || !this.small) break;
         try {
           const ed = structuredClone(base);
-          applyStyle(ed, recipe(st.id, P, A, { geoPlain: false }), 100, {}, enhancedIn(ed, rec.meta?.enhanced));
+          applyStyle(ed, recipe(st.id, P, A, { geoPlain: false, grids }), 100, {}, enhancedIn(ed, rec.meta?.enhanced));
           await r.setLut(ed.preset);
           r.render(ed, size, size);
           const t = makeCanvas(size, size);
@@ -817,12 +846,13 @@ export class Editor {
     note.textContent = cur ? `${styleName(cur.id)} — tuned for this photo: ${(cur.r?.notes || []).join(', ') || 'balanced to its light and colour'}.` : 'Pick a style. Each one reads this photo first — light, colour, faces, horizon — and adapts to it. Everything stays editable.';
     const row = document.createElement('div');
     row.className = 'hscroll styles-row';
-    for (const st of STYLES) {
+    const fit = this.styleInfo?.fit, list = fit ? [STYLES.find(s => s.id === fit), ...STYLES.filter(s => s.id !== fit)] : STYLES;
+    for (const st of list) {
       const b = document.createElement('button');
       b.className = 'preset style-tile' + (cur?.id === st.id ? ' on' : '');
       b.dataset.id = st.id; b.title = st.desc;
       b.append(this.styleThumbs.get(st.id) ? cloneCanvas(this.styleThumbs.get(st.id)) : makeCanvas(2, 2));
-      b.insertAdjacentHTML('beforeend', `<span>${esc(st.name)}</span>`);
+      b.insertAdjacentHTML('beforeend', `<span>${esc(st.name)}</span>${st.id === fit ? '<em class="fit">For this photo</em>' : ''}`);
       b.onclick = () => this.applyStyleId(st.id);
       row.append(b);
     }
@@ -834,6 +864,11 @@ export class Editor {
       const btn = (label, fn, on = false) => { const x = document.createElement('button'); x.className = 'opt' + (on ? ' on' : ''); x.textContent = label; x.onclick = fn; acts.append(x); };
       btn('Revert style', () => this.revertStyle());
       if (cur.id === 'cinematic') btn('Letterbox 2.39:1', () => this.toggleLetterbox(), !!cur.letterbox);
+      if (cur.id === 'streaks') {
+        btn('Other way', () => { const s = this.e.streak; s.ang = s.ang > 0 ? s.ang - 180 : s.ang + 180; this.commit('Streaks: other way'); this.draw(); });
+        btn('Tap another object', () => this.applyStyleId('streaks', { again: true }));
+        btn('Adjust streaks', () => { this.sel.effects = 'streak.a'; this.setTab('effects'); });
+      }
       btn('Fine-tune', () => this.setTab('light'));
       this.tool.append(acts);
     }
@@ -846,11 +881,21 @@ export class Editor {
     this.styleApplying = true;
     try {
       const { P, A } = await this._analyzeStyle();
+      let streak = null;
+      if (id === 'streaks') {
+        const own = this.e.masks.filter(m => !this.e.autoStyle?.maskIds?.includes(m.id)).length;
+        if (own > 2) { toast('Motion Streaks needs 2 free mask places — delete a mask in Adjust › Masks first', 3600); return; }
+        const cur = this.tapped, grid = extra.again || !cur ? await this._tapSubject() : cur.grid;
+        if (!grid || !this.small) return;
+        const s = this.small, W = s.width, H = s.height;
+        if (grid !== cur?.grid) this.tapped = { grid, trees: selectTrees(s, W, H, grid), way: streakAngle(s, W, H, grid) };
+        streak = this.tapped;
+      }
       if (id === 'portrait' && this.segState !== 'ready') { toast('Finding the person…', 3000); await this._ensureSeg(); }
       const keep = { letterbox: extra.letterbox ?? (this.e.autoStyle?.id === id ? this.e.autoStyle.letterbox : false) };
       const strength = this.e.autoStyle?.id === id ? this.e.autoStyle.strength : 100;
       removeStyle(this.e);
-      const R = recipe(id, P, A, this._styleCtx({ letterbox: keep.letterbox }));
+      const R = recipe(id, P, A, this._styleCtx({ letterbox: keep.letterbox, streak }));
       applyStyle(this.e, R, strength, keep, enhancedIn(this.e, this.rec.meta?.enhanced));
       if (R.masks.length) this.maskIdx = this.e.masks.length - 1;
       this.commit(`Auto Edit: ${styleName(id)}`);

@@ -83,6 +83,7 @@ addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); windo
       <button id="autoshoot-btn" class="round-btn hide" aria-label="Auto-shoot" aria-pressed="true"></button>
       <button id="snap-btn" class="round-btn hide" aria-label="Snap to frame"></button>
     </div>
+    <button id="pack-chip" class="pill small" hidden></button>
     <button id="auto-undo" class="pill" hidden>Not this one</button>
     <pre id="auto-debug" hidden></pre>
     <div id="night-ui" hidden><b>Hold still…</b><span class="track"><i></i></span></div>
@@ -160,6 +161,17 @@ addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); windo
   <input id="file-in" type="file" accept="image/*" multiple hidden>
   <input id="pro-in" type="file" accept="image/*" capture="environment" hidden>
   <input id="backup-in" type="file" accept=".zip,application/zip" multiple hidden>
+</section>
+
+<!-- ============ REFERENCE PHOTOS ============ -->
+<section id="refs" class="screen" aria-label="Reference photos">
+  <header class="bar">
+    <button id="refs-back" class="icon" aria-label="Back to library"></button>
+    <div class="bar-title"><b>Reference photos</b><small id="refs-sub"></small></div>
+    <button id="refs-new" class="txt">New pack</button>
+  </header>
+  <div id="refs-list"></div>
+  <input id="refs-in" type="file" accept="image/*" multiple hidden>
 </section>
 
 <!-- ============ VIEWER ============ -->

@@ -1,12 +1,12 @@
 // Library + viewer: albums, date search, sort, favourites, batch edits,
 // export options, backup/restore, crop suggestions and the burst best-shot picker.
-import { $, $$, clamp, icon, toast, hideToast, uid, esc, fmtDate, fmtBytes, decodeImage, imageDims, makeCanvas, freeCanvas, openSheet, confirmSheet, askText, shareFiles, store, stamp } from './util.js';
+import { $, $$, clamp, icon, toast, hideToast, uid, esc, fmtDate, fmtBytes, decodeImage, imageDims, makeCanvas, freeCanvas, openSheet, confirmSheet, askText, shareFiles, store, stamp, snack } from './util.js';
 import { listPhotos, savePhoto, getOriginal, getPreview, deletePhotos, pack, unpack, kvGet, kvSet, addPhoto } from './db.js';
 import { makeDerived, exportFiles, renderPhoto, EXPORT_SIZES, previewSide } from './render.js';
 import { normalizeEdits, freshEdits, withShared, geoInfo, isNeutral } from './gl.js';
 import { PRESETS, loadCustomPresets, applyLook } from './presets.js';
 import { analyzeStill } from './vision.js';
-import { scoreRecs } from './photoscore.js';
+import { scoreRecs, scoresOf } from './photoscore.js';
 import { iou } from './score.js';
 import { FULL as FULL_CROP, geoKeyOf, geoCanvas, pickFrame, smartValid, sameCrop } from './frames.js';
 import { readExif } from './exif.js';
@@ -257,6 +257,7 @@ async function libraryMenu() {
     item('upload', 'Restore from backup', () => $('#backup-in').click());
     item('star', 'Find best photos', findBestPhotos);
     item('auto', 'Find better crops', rescoreAll);
+    item('frame', 'Reference photos', () => app.openRefs());
     item('plus', 'Import from Photos', () => $('#file-in').click());
     $('[data-st]', s).textContent = await storageLine();
   });
@@ -353,7 +354,9 @@ async function importFiles(files, input) {
 async function deleteRecs(recs, fromViewer = false) {
   const n = recs.length;
   if (!n || !(await confirmSheet(`Delete ${n} photo${n > 1 ? 's' : ''}?`, 'They’ll be removed from Lens. This can’t be undone (unless you have a backup).'))) return;
+  const learn = await learnFrom(recs).catch(() => () => {});
   await deletePhotos(recs.map(r => r.id));
+  learn().catch(() => {});
   recs.forEach(r => selected.delete(r.id));
   if (!fromViewer) selecting = false;
   await reload(); app.refreshThumb();
@@ -367,7 +370,28 @@ async function toggleFav(recs) {
   const val = !recs.every(r => r.fav);
   for (const r of recs) { r.fav = val; await savePhoto(r); }
   toast(val ? 'Added to Favorites' : 'Removed from Favorites', 1200);
+  if (val && recs.length === 1) offerRef(recs[0]).catch(() => {}); // only a question, and never in the way
   if (app.screen() === 'library') render();
+}
+
+// A view (no people in it) that you favourited can become a reference photo: Lens asks.
+const SCENERY = ['landscape', 'architecture', 'city'];
+async function offerRef(rec) {
+  if (rec.broken || (rec.meta?.view === 'people')) return;
+  if (!SCENERY.includes(rec.meta?.scene)) { // not an AUTO LANDSCAPE photo: only if nobody is in it
+    const s = scoresOf(rec) || (await scoreRecs([rec]))[0];
+    if (!s || s.faces) return;
+  }
+  const b = await getPreview(rec.id), img = b && (await decodeImage(b, 1.5e6));
+  if (img) await (await import('./refs-ui.js')).offerFavourite(rec, img, snack);
+}
+// Deleted within two minutes of AUTO LANDSCAPE taking it: that look counts slightly
+// against similar views. Only fingerprints are kept.
+async function learnFrom(recs) {
+  const fresh = recs.filter(r => r.meta?.mode === 'auto' && SCENERY.includes(r.meta.scene) && !r.fav && Date.now() - r.created < 120000).slice(0, 3);
+  if (!fresh.length) return () => {};
+  const blobs = await Promise.all(fresh.map(r => getPreview(r.id).catch(() => null)));
+  return async () => { const R = await import('./refs.js'); for (let i = 0; i < fresh.length; i++) if (blobs[i]) await R.learnNo(await decodeImage(blobs[i], 1e6), fresh[i].meta.pack || null).catch(() => {}); };
 }
 
 function albumSheet(recs) {
@@ -757,6 +781,11 @@ function combineScores(list) {
   const norm = vals => { const lo = Math.min(...vals), hi = Math.max(...vals); return vals.map(v => (hi > lo ? (v - lo) / (hi - lo) : 0.5)); };
   const sharp = norm(list.map(s => Math.log10(1 + s.sharp))), fr = norm(list.map(s => s.framing));
   list.forEach((s, i) => {
+    if (!s.faces) { // scenery: no eyes or smiles, but how much it looks like your reference photos
+      const w = [[sharp[i], 0.3], [fr[i], 0.2], [s.aes != null ? clamp((s.aes - 3.5) / 3, 0, 1) : null, 0.3], [s.like, 0.2]].filter(q => q[0] != null);
+      s.total = w.reduce((t, q) => t + q[0] * q[1], 0) / w.reduce((t, q) => t + q[1], 0);
+      return;
+    }
     const eyes = s.faces ? s.eyes ?? 0.7 : 0.7, smile = s.faces ? s.smile ?? 0 : 0.3;
     const aes = s.aes != null ? clamp((s.aes - 3.5) / 3, 0, 1) : null;
     s.total = aes != null
@@ -780,7 +809,7 @@ export async function bestShot(ids) {
   let best = total.indexOf(Math.max(...total));
   const urlsB = recs.map(r => URL.createObjectURL(unpack(r.thumb)));
   await openSheet((s, close) => {
-    s.innerHTML = `<h2>Best shot</h2><p>Ranked on your phone by sharpness, open eyes, smiles, framing${aesOK ? ' and an aesthetics model' : ''}. Tap another to choose it.</p><div class="burst-row"></div>
+    s.innerHTML = `<h2>Best shot</h2><p>Ranked on your phone by sharpness, ${scores.some(q => q.faces) ? 'open eyes, smiles, ' : ''}framing${aesOK ? ' and an aesthetics model' : ''}. Tap another to choose it.</p><div class="burst-row"></div>
       <div class="btns"><button class="btn primary" data-keep></button><button class="btn" data-all>Keep all ${recs.length}</button></div>`;
     const row = $('.burst-row', s);
     const draw = () => {
@@ -824,7 +853,7 @@ async function findBestPhotos() {
   const top = scored.slice(0, n), aesOK = scored.some(s => s.aes != null);
   const urls = top.map(t => URL.createObjectURL(unpack(t.rec.thumb)));
   await openSheet((s, close) => {
-    s.innerHTML = `<h2>Best photos</h2><p>Your top ${top.length} of ${scored.length}, ranked on your phone by sharpness, open eyes, smiles, framing${aesOK ? ' and an aesthetics model' : ''}. Tap one to open it.</p>
+    s.innerHTML = `<h2>Best photos</h2><p>Your top ${top.length} of ${scored.length}, ranked on your phone by sharpness, ${scored.some(q => q.s?.faces ?? q.faces) ? 'open eyes, smiles, ' : ''}framing${aesOK ? ' and an aesthetics model' : ''}. Tap one to open it.</p>
       <div class="pick-grid"></div>
       <div class="btns"><button class="btn primary" data-fav>♥ Add these to Favorites</button><button class="btn" data-crops>Find better crops for these</button></div>`;
     const grid = $('.pick-grid', s);

@@ -1,9 +1,9 @@
 // Vision worker: all MediaPipe inference + image statistics run here so the
 // camera preview on the main thread never stalls. Module worker; MediaPipe
 // loads its module-flavoured wasm loader via import().
-import { FilesetResolver, PoseLandmarker, ObjectDetector, FaceDetector, FaceLandmarker, ImageSegmenter, InteractiveSegmenterLegacy } from './vision_bundle.mjs';
+import { FilesetResolver, PoseLandmarker, ObjectDetector, FaceDetector, FaceLandmarker, ImageSegmenter, InteractiveSegmenterLegacy, ImageEmbedder } from './vision_bundle.mjs';
 import { MODE, pickSubject, bestCrop, topCrops, sharpness } from './score.js';
-import { grid, buildScene, meanLuma, lift, liftCanvas, analyzeFrame } from './scene.js';
+import { grid, buildScene, meanLuma, lift, liftCanvas, analyzeFrame, lookOf, lookAlike, placeOf } from './scene.js';
 
 // MediaPipe's native logging (glog lines, GL info) is noise in the console.
 // (TFLite even prints its "INFO:" banner through console.error.)
@@ -14,7 +14,7 @@ for (const k of ['log', 'info', 'warn', 'debug', 'error']) {
 
 const BASE = new URL('./', import.meta.url).href;
 const MODEL = n => `${BASE}${n}`;
-let files = null, pose = null, objects = null, faceDet = null, face = null, seg = null, magic = null;
+let files = null, pose = null, objects = null, faceDet = null, face = null, seg = null, magic = null, embedder = null;
 const running = new Map(), loaded = {};
 const say = (log, extra) => self.postMessage({ log, ...extra });
 let ts = 0;
@@ -62,6 +62,8 @@ const loadObjects = once(async () => (objects = await create(ObjectDetector, 'ef
 // Small (230 KB) face model: finds close-up faces when the body model can't.
 const loadFaceDet = once(async () => (faceDet = await create(FaceDetector, 'blaze_face_short_range.tflite', { runningMode: 'VIDEO', minDetectionConfidence: 0.55 })));
 const loadFace = once(async () => (face = await create(FaceLandmarker, 'face_landmarker.task', { runningMode: 'IMAGE', numFaces: 6, outputFaceBlendshapes: true })));
+// Fingerprints of a picture, for the reference packs (4 MB; only loaded once there are references).
+const loadEmbed = once(async () => (embedder = await create(ImageEmbedder, 'mobilenet_v3_small.tflite', { runningMode: 'IMAGE', l2Normalize: true })));
 // The camera can start with the body model alone; the others follow in the
 // background, one by one, and live frames use whatever is there.
 async function ensureFirst() {
@@ -176,7 +178,7 @@ const H = {
     const W = bmp.width, Hh = bmp.height;
     for (const t of [pose, objects, faceDet]) if (t) await runMode(t, 'IMAGE');
     let g = grid(bmp, 320), src = bmp;
-    const luma = meanLuma(g);
+    const luma = meanLuma(g), pl = placeOf(bmp, luma < 70);
     if (luma < 70) { src = lift(bmp, Math.min(6, 110 / Math.max(luma, 6))); g = grid(liftCanvas, 320); }
     const det = detect(src, W, Hh, false, true);
     const scene = buildScene(det, g, W, Hh, { x: 0, y: 0, w: W, h: Hh });
@@ -195,7 +197,7 @@ const H = {
       try { const c = bestCrop(s, scene, { cropA: a, live: false, current: null }).best.c; crops[k] = nb(c); } catch { /* no crop */ }
     }
     const horizon = scene.horizon && { angle: scene.horizon.angle, strength: scene.horizon.strength };
-    return { kind: s?.kind || null, resolved: s?.mode || null, people, crops, horizon, box: s?.box ? nb(s.box) : null, objects: scene.objects.map(o => o.label) };
+    return { kind: s?.kind || null, resolved: s?.mode || null, place: { urban: pl.urban, nature: pl.nature }, people, crops, horizon, box: s?.box ? nb(s.box) : null, objects: scene.objects.map(o => o.label) };
   },
 
   // "Find best frame": top 3 crops across aspect ratios for a still (0–1 image coords).
@@ -315,6 +317,58 @@ const H = {
   },
 };
 
+// ---------- reference packs (refs.js) ----------
+// Two fingerprints of one picture: what the model sees in it, and plain measurements.
+let embCanvas = null;
+function fingerprint(bmp) {
+  embCanvas ||= new OffscreenCanvas(224, 224);
+  const g = embCanvas.getContext('2d', { willReadFrequently: true }); g.imageSmoothingQuality = 'high';
+  g.drawImage(bmp, 0, 0, 224, 224);
+  // Pixels, not the canvas: WebKit can hand the model an older picture from a reused canvas
+  // (measured: 41 of 91 matches went to the wrong pack; with pixels 0 of 105).
+  return { emb: embedder.embed(g.getImageData(0, 0, 224, 224)).embeddings[0], ...lookOf(bmp) };
+}
+const floats = a => ({ floatEmbedding: a, headIndex: 0, headName: '' });
+let packs = { v: null, packs: [], no: [] };
+Object.assign(H, {
+  // Loads the model ahead of time, after everything the live picture needs.
+  async warmEmbed() { await ensureFirst(); await loadRest(); return { ok: !!(await loadEmbed()) }; },
+  async embed({ bmp }) {
+    await ensureFiles();
+    if (!(await loadEmbed())) { bmp.close(); return { emb: null }; }
+    const f = fingerprint(bmp); bmp.close();
+    return { emb: Float32Array.from(f.emb.floatEmbedding), look: f.look, nature: f.nature };
+  },
+  refs({ v, packs: list, no }) {
+    packs = { v, packs: list.map(p => ({ id: p.id, refs: p.refs.map(r => ({ id: r.id, look: r.look, e: floats(r.emb) })) })), no: no.map(r => ({ pack: r.pack, e: floats(r.emb) })) };
+    return { ok: true };
+  },
+  // How close is each picture to each pack? like = the average similarity to its three
+  // closest references, from 0 (nothing like them) to 1 (could be one of them).
+  like({ bmps, v }) {
+    if (v !== packs.v) return { need: true };
+    if (!embedder) return null; // still loading: never holds up the live picture
+    return bmps.map(bmp => {
+      const f = fingerprint(bmp), likes = {}, near = {};
+      const sim = e => { try { return ImageEmbedder.cosineSimilarity(f.emb, e); } catch { return 0; } };
+      const no = packs.no.map(r => ({ pack: r.pack, s: sim(r.e) }));
+      for (const p of packs.packs) {
+        if (!p.refs.length) continue;
+        const top = p.refs.map(r => ({ id: r.id, s: sim(r.e), look: r.look })).sort((a, b) => b.s - a.s).slice(0, 3);
+        const avg = top.reduce((t, r) => t + r.s, 0) / top.length, look = top.reduce((t, r) => t + lookAlike(f.look, r.look), 0) / top.length;
+        // unrelated photos measure 0.05–0.25, the same kind of place 0.35–0.6
+        let like = Math.min(1, Math.max(0, (avg - 0.12) / 0.38)) * (0.8 + 0.2 * look);
+        // looks you deleted right after AUTO took them count slightly against
+        const bad = Math.max(0, ...no.filter(r => !r.pack || r.pack === p.id).map(r => r.s));
+        if (bad > 0.6) like *= 1 - 0.25 * Math.min(1, (bad - 0.6) / 0.3);
+        likes[p.id] = Math.round(like * 100) / 100;
+        near[p.id] = top.map(r => ({ id: r.id, s: Math.round(r.s * 100) / 100 }));
+      }
+      return { packs: likes, near, look: f.look, nature: f.nature };
+    });
+  },
+});
+
 let roiCanvas = null;
 async function eyesIn(bmp, rois) {
   await loadFace();
@@ -363,8 +417,8 @@ H.cutout = async ({ bmp, x, y }) => {
 // One job at a time. Live frames use the models in video mode and still photos in
 // image mode; interleaving the two made detections fail silently.
 let jobs = Promise.resolve();
-// Warming the eyes model only loads files, so live frames needn't wait for it.
-self.onmessage = ({ data }) => { if (data.type === 'warmFace') handle(data); else jobs = jobs.then(() => handle(data)); };
+// Warming the eyes or fingerprint model only loads files, so live frames needn't wait for it.
+self.onmessage = ({ data }) => { if (data.type === 'warmFace' || data.type === 'warmEmbed') handle(data); else jobs = jobs.then(() => handle(data)); };
 async function handle(data) {
   const { id, type } = data;
   try {
